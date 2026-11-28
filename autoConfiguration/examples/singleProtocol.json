@@ -1,35 +1,31 @@
 {
-  "projectName": "Sensor",
-  "gridWidth": 3,
+  "projectName": "Soc",
+  "gridWidth": 2,
   "fabricClock": "fabric",
   "initiators": [
-    {"name": "cpu", "protocol": "apb", "clock": "cpu", "router": 0},
-    {"name": "dsp", "protocol": "apb", "clock": "fabric", "router": 0}
+    {"name": "cpu", "protocol": "axiLite", "clock": "cpu", "router": 0}
   ],
   "targets": [
     {
-      "name": "sram",
-      "protocol": "apb",
+      "name": "ram",
+      "protocol": "axiLite",
       "clock": "fabric",
-      "router": 4,
-      "addressMap": [{"base": "0x0000_0000", "end": "0x0000_FFFF"}]
+      "router": 1,
+      "addressMap": [{"base": "0x0000_0000", "size": "0x4000"}]
     },
     {
       "name": "timer",
       "protocol": "apb",
-      "clock": "peripheral",
-      "router": 5,
-      "addressMap": [
-        {"base": "0x4000_0000", "size": "0x100"},
-        {"base": "0x4000_1000", "size": "0x100"}
-      ]
+      "clock": "periph",
+      "router": 2,
+      "addressMap": [{"base": "0x4000_0000", "size": "0x1000"}]
     },
     {
       "name": "gpio",
       "protocol": "apb",
-      "clock": "peripheral",
-      "router": 5,
-      "addressMap": [{"base": "0x4001_0000", "size": "0x1000"}]
+      "clock": "periph",
+      "router": 3,
+      "addressMap": [{"base": "0x4000_1000", "size": "0x1000"}]
     }
   ]
 }
