@@ -5,8 +5,11 @@
 This document describes the formal verification (FV) plan for the NoC
 `router` ([rtl/fabric/router.sv](../../../rtl/fabric/router.sv)). The router
 buffers packets from its local NI and four mesh neighbours in five input
-FIFOs, picks one with a round-robin arbiter and forwards it with XY routing
-to the NI or a neighbour over a registered valid/ready interface.
+FIFOs, decodes each FIFO head with XY routing into a request for one output,
+and has one round-robin `arbiter` per output (a 5x5 crossbar). Each output
+loads its granted packet into a registered valid/ready output whenever the
+register is empty or being emptied, so all five outputs can forward in the
+same cycle and each output forwards one packet per cycle.
 
 The goal is an unbounded proof that, for every legal stimulus, the router
 never loses, duplicates, corrupts or misroutes a packet, obeys valid/ready,
@@ -16,7 +19,7 @@ arbitrates fairly and always makes forward progress.
 
 | Item          | Value                                                        |
 |---------------|--------------------------------------------------------------|
-| Top module    | `router` (+ `arbiter`, `roundRobinArbiter`, `synchronousFifo`) |
+| Top module    | `router` (+ 5x `arbiter`, `roundRobinArbiter`, `synchronousFifo`) |
 | Parameters    | `GRID_WIDTH`, `PACKET_WIDTH`, `FIFO_ADDRESS_WIDTH`, `ROUTER_ROW`, `ROUTER_COL` |
 | Clock         | `i_clk`                                                      |
 | Reset         | `i_arst_n` (async, active-low)                               |
@@ -38,11 +41,16 @@ Packed into `[5]` arrays indexed by `pa_noc::ty_DIRECTION`
 
 ### 2.2 Key internal signals (white-box references)
 
+Arrays indexed `[j][i]` are output `j`, input FIFO `i`.
+
 | Signal                       | Description                                         |
 |------------------------------|-----------------------------------------------------|
-| `u_dut.u_arbiter.grant`      | One-hot round-robin grant (registered `grant_q`)     |
-| `u_dut.fifoReadEn`           | Per-FIFO pop = `grant & (packetForwarded && packetIsValid)` |
-| `u_dut.packet`, `u_dut.packetIsValid` | Arbiter output (granted FIFO head)        |
+| `u_dut.genOutput[j].u_arbiter.grant` | One-hot round-robin grant of output `j` (registered `grant_q`) |
+| `u_dut.requestToOutput`      | `[j][i]`: FIFO `i` head is XY-routed to output `j`   |
+| `u_dut.outputPacket`, `u_dut.outputPacketIsValid` | Per-output arbiter output (granted FIFO head) |
+| `u_dut.outputLoad`           | Per-output load of the output register = `outputPacketIsValid && (!o_valid \|\| i_ready)` |
+| `u_dut.fifoReadEnByOutput`   | `[j][i]`: output `j` pops FIFO `i` (= `grant & outputLoad`) |
+| `u_dut.fifoReadEn`           | Per-FIFO pop, OR over outputs                        |
 | `u_dut.u_<dir>Fifo.{readPointer_q,writePointer_q,mem}` | FIFO state, used only by helper invariants |
 
 ## 3. Verification strategy
@@ -56,13 +64,16 @@ Packed into `[5]` arrays indexed by `pa_noc::ty_DIRECTION`
   `assert/assume/cover property`. Every boolean includes a `!i_arst_n` term.
 - **Reference models in the checker:**
   - *Occupancy model*: per-port packet count (+1 on input handshake, -1 on
-    FIFO pop). Gives the expected ready and request (`hasPacket`).
-  - *Wait counters*: acks given to other ports while a port waits.
+    FIFO pop). Gives the expected ready.
+  - *Wait counters*: per output `j` and input `i`, loads output `j` gives to
+    other inputs while input `i` requests output `j` and is not granted.
   - *Symbolic tracked packet*: on a free `i_trackPick`, the packet pushed into
     free port `i_trackPort` is recorded with the number of packets ahead of it.
-    Each pop of that FIFO decrements the count; the pop at zero is the tracked
-    packet leaving. Because the pick is free, the proof covers every packet
-    on every port (Wolper-style data independence).
+    Each pop of that FIFO decrements the count; the pop at zero moves the
+    tracked packet into the output register of the output that popped it,
+    and the handshake on that output delivers it. Because the pick is free,
+    the proof covers every packet on every port (Wolper-style data
+    independence).
 - **Coverage:** `check_cov` stimuli (reachability) and COI (checker
   observability) on `u_dut`.
 
@@ -86,9 +97,10 @@ Legend: **Dir** = Assertion (A), Cover (C).
 
 | ID | Dir | Property | Checker name |
 |----|-----|----------|--------------|
-| O1 | A | At most one output valid at a time (a packet goes one way). | `assert_outValidOneHot` |
 | O2 | A | Per output: valid && !ready ⇒ next cycle valid stays high and data is unchanged. | `genAssertOutStable[*].assert_outStableWhileStalled` |
-| O3 | A | No forwards on two consecutive cycles (documents 1 packet / 2 cycles throughput). | `assert_noBackToBackForward` |
+
+The old O1 (one output valid at a time) and O3 (no back-to-back forwards)
+were removed: outputs now forward in parallel and back to back (see C5, C6).
 
 ### 5.2 XY routing
 
@@ -104,82 +116,99 @@ Legend: **Dir** = Assertion (A), Cover (C).
 
 | ID | Dir | Property | Checker name |
 |----|-----|----------|--------------|
-| F1 | A | Each forward pops exactly one FIFO; no pop without a forward. | `assert_forwardPopsOneFifo` |
+| F1 | A | Per output: each load pops exactly one FIFO; no pop without a load. | `genAssertLoadPops[*].loadPopsOneFifo` |
+| F4 | A | Per FIFO: popped by at most one output (no duplication). | `genAssertFifo[*].fifoPoppedByOneOutput` |
 | F2 | A | A FIFO is only popped while it holds a packet. | `genAssertFifo[*].assert_popOnlyNonEmpty` |
 | F3 | A | `o_<dir>Ready` == occupancy < DEPTH (no overflow, no needless back-pressure). | `genAssertFifo[*].assert_readyMatchesOccupancy` |
 
-### 5.4 Arbitration
+### 5.4 Arbitration (per output `j`)
 
 | ID | Dir | Property | Checker name |
 |----|-----|----------|--------------|
-| R1 | A | Grant is one-hot or zero. | `assert_grantOneHot` |
-| R2 | A | A grant whose FIFO still has a packet is held until that packet is forwarded. | `assert_grantHeldUntilAck` |
-| R3 | A | Strict round-robin: a waiting port is granted before more than 4 (N-1) other packets are forwarded. | `genAssertFairness[*].roundRobinFair` |
-| R4 | A | Starvation freedom: a waiting port is granted before more than 8 (2(N-1)) other packets are forwarded. | `genAssertFairness[*].starvationFree` |
+| R1 | A | Grant is one-hot or zero. | `genAssertArbiter[*].grantOneHot` |
+| R2 | A | A grant to an input still requesting output `j` is held until its packet is loaded. | `genAssertArbiter[*].grantHeldUntilLoad` |
+| R3 | A | Strict round-robin: an input waiting for output `j` is granted before more than 4 (N-1) other packets are loaded into output `j`. | `genAssertArbiter[*].genAssertFairness[*].roundRobinFair` |
+| R4 | A | Starvation freedom at 8 (2(N-1)) loads. | `genAssertArbiter[*].genAssertFairness[*].starvationFree` |
 
 ### 5.5 Data integrity
 
 | ID | Dir | Property | Checker name |
 |----|-----|----------|--------------|
 | H1 | A | Helper: occupancy model == FIFO `writePointer - readPointer`. | `genAssertOccupancyModel[*].occupancyMatchesPointers` |
-| H2 | A | Helper: a valid output register equals the arbiter's current packet. | `genAssertOutMatchesArbiter[*].outMatchesArbiter` |
 | H3 | A | Helper: tracked packet is in FIFO memory at `readPointer + ahead`. | `trackedInMemory` |
 | D1 | A | Helper invariant: a tracked packet is still inside its FIFO (`ahead < occupancy`). | `assert_trackedInFifo` |
-| D2 | A | The tracked packet leaves the router unmodified and in FIFO order. | `assert_trackedPacketIntegrity` |
+| D3 | A | The tracked packet is loaded into an output register unmodified and in FIFO order. | `assert_trackedLoadIntegrity` |
+| D2 | A | While in the output register the tracked packet is valid and unmodified until handshaked, so it leaves the router intact. | `assert_trackedPacketIntegrity` |
 
-H1–H3 make D2 inductive. Without them D2 did not converge; with them it
-proves in under a second.
+H1 and H3 make D3 inductive.
 
-D2 + F1 + O1 together give: every output packet is exactly one previously
-accepted packet, unmodified, and every packet leaves exactly once.
+D2 + D3 + F1 + F4 together give: every output packet is exactly one
+previously accepted packet, unmodified, and every packet leaves exactly once.
 
-### 5.6 Work conserving
+### 5.6 Work conserving (per output `j`)
 
 | ID | Dir | Property | Checker name |
 |----|-----|----------|--------------|
-| W1 | A | Arbiter work-conserving: a packet in any FIFO is presented next cycle unless a pop just happened. | `arbiterWorkConserving` |
-| W2 | A | Output work-conserving: a presented packet is on a registered output next cycle unless just forwarded. | `outputWorkConserving` |
+| W1 | A | Arbiter work-conserving: an input requesting output `j` is presented next cycle unless output `j` just loaded. | `arbiterWorkConserving` |
+| W2 | A | Output work-conserving: a presented packet is loaded into an empty output register, so the output is valid next cycle. | `outputWorkConserving` |
+| W3 | A | No bubble: a presented packet is loaded in the same cycle the output register is emptied by a handshake. | `noBubble` |
 
-With R4 and O2, W1 and W2 mean every accepted packet is delivered as long as
-the downstream keeps accepting.
+With R4 and O2, W1–W3 mean every accepted packet is delivered as long as
+the downstream keeps accepting, at one packet per cycle per output.
 
 ### 5.7 Covers (reachability)
 
 | ID | Dir | Property | Checker name |
 |----|-----|----------|--------------|
-| C1 | C | Each output handshakes. | `genCover[*].cover_outHandshake` |
-| C2 | C | Each input FIFO fills (ready low). | `genCover[*].cover_inFifoFull` |
-| C3 | C | All five FIFOs non-empty at once. | `cover_allPortsContending` |
-| C4 | C | A tracked packet is delivered. | `cover_trackedDelivered` |
-| C5 | C | Peak throughput: forwards two cycles apart. | `cover_peakThroughput` |
+| C1 | C | Each output handshakes. | `genCover[*].outHandshakeSeen` |
+| C2 | C | Each input FIFO fills (ready low). | `genCover[*].inFifoFull` |
+| C3 | C | All five FIFOs non-empty at once. | `allPortsContending` |
+| C4 | C | A tracked packet is delivered. | `trackedDeliveredSeen` |
+| C5 | C | Peak throughput: each output handshakes on consecutive cycles. | `genCover[*].peakThroughput` |
+| C6 | C | Two outputs handshake in the same cycle. | `parallelForward` |
+| C7 | C | All five outputs handshake in the same cycle. | `allOutputsForward` |
 
 ## 6. Proof bring-up order
 
-1. Covers C1–C5 (sanity: environment not over-constrained).
-2. Shallow safety: O1, R1, F2, F3, X1–X5.
-3. Handshake/arbitration: O2, O3, F1, R2.
-4. Data integrity D1, D2 (D1 is the induction helper for D2).
-5. Fairness R3.
-6. Work conserving W1, W2.
+1. Covers C1–C7 (sanity: environment not over-constrained).
+2. Shallow safety: R1, F2, F3, F4, X1–X5.
+3. Handshake/arbitration: O2, F1, R2.
+4. Data integrity D1, D3, D2 (H1, H3, D1 are induction helpers).
+5. Fairness R3, R4.
+6. Work conserving W1–W3.
 7. Coverage: stimuli and COI on `u_dut` ≈ 100%.
 
-## 7. Results (2026-11-11, JasperGold 2026.09p001, after F-1 fix)
+## 7. Results (2026-12-01, JasperGold 2026.09p002, per-output arbitration)
 
 Re-run with `make formalRouterTb`; logs in `logs/formalRouterTb/`
 (`jg.log`, `router_fv_summary.rpt`, `router_cov.rpt`).
 
 | Group | Properties | Result |
 |-------|------------|--------|
-| Output interface | O1, O2 (x5), O3 | Proven |
+| Output interface | O2 (x5) | Proven |
 | XY routing | X1–X5 | Proven |
-| Input FIFOs | F1, F2 (x5), F3 (x5) | Proven |
-| Arbitration | R1, R2, R3 (x5), R4 (x5) | Proven |
-| Helpers | H1 (x5), H2 (x5), H3, D1 | Proven |
-| Data integrity | D2 | Proven |
-| Work conserving | W1, W2 | Proven |
-| Covers | C1–C5 | All covered |
+| Input FIFOs | F1 (x5), F2 (x5), F3 (x5), F4 (x5) | Proven |
+| Arbitration | R1 (x5), R2 (x5), R3 (x25), R4 (x25) | Proven |
+| Helpers | H1 (x5), H3, D1 | Proven |
+| Data integrity | D2, D3 | Proven |
+| Work conserving | W1 (x5), W2 (x5), W3 (x5) | Proven |
+| Covers | C1–C7 | All covered |
 
-All properties prove in under 2 s each.
+114 assertions proven, 19 covers covered; every property proves in under
+3 s. All five outputs forwarding in the same cycle (C7) is reached 4 cycles
+after reset.
+
+Stimuli coverage of `u_dut` is 91.7%. Every unreachable item is caused by
+reset (the `!i_arst_n` branch of each flop and toggles of the reset nets),
+because the reset is only applied at the start of the proof.
+
+### History: single shared arbiter (before 2026-12-01)
+
+The router previously had one arbiter for all five outputs and only acked it
+on the registered output handshake. O1 proved that at most one output was
+ever valid and O3 that a router never forwarded on two consecutive cycles
+(one packet every two cycles per router). Both were removed when the router
+moved to per-output arbitration.
 
 ### F-1: round-robin arbiter grants each port twice in a row (FIXED)
 

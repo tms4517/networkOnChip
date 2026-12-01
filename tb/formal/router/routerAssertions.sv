@@ -8,9 +8,11 @@
 //
 // The five router ports are packed into arrays indexed by
 // `pa_noc::ty_DIRECTION` (NI, NORTH, SOUTH, EAST, WEST) so per-port properties
-// can be repeated with a for loop. Port-level properties are black-box; the
-// arbiter grant and FIFO pops are white-box references used to prove
-// arbitration fairness and to track a packet through the router.
+// can be repeated with a for loop. The router has one arbiter per output, so
+// white-box arrays indexed [j][i] are output j, input FIFO i. Port-level
+// properties are black-box; the per-output grants, requests, loads and FIFO
+// pops are white-box references used to prove arbitration fairness and to
+// track a packet through the router.
 
 `default_nettype none
 
@@ -43,13 +45,16 @@ module routerAssertions
 , input var logic [NUM_PORTS-1:0]                   i_outValid
 , input var logic [NUM_PORTS-1:0]                   i_outReady
 
-  // White-box: arbiter grant and input FIFO pops
-, input var logic [NUM_PORTS-1:0] i_grant
-, input var logic [NUM_PORTS-1:0] i_fifoReadEn
+  // White-box: per-output arbiters ([output][input FIFO]) and FIFO pops
+, input var logic [NUM_PORTS-1:0][NUM_PORTS-1:0]    i_grant
+, input var logic [NUM_PORTS-1:0][NUM_PORTS-1:0]    i_request
+, input var logic [NUM_PORTS-1:0][NUM_PORTS-1:0]    i_fifoReadEnByOutput
+, input var logic [NUM_PORTS-1:0]                   i_fifoReadEn
+, input var logic [NUM_PORTS-1:0]                   i_outputLoad
+, input var logic [NUM_PORTS-1:0][PACKET_WIDTH-1:0] i_outputPacket
+, input var logic [NUM_PORTS-1:0]                   i_outputPacketIsValid
 
-  // White-box: arbiter output and FIFO state (helper invariants only)
-, input var logic [PACKET_WIDTH-1:0]                           i_arbiterPacket
-, input var logic                                              i_arbiterPacketIsValid
+  // White-box: FIFO state (helper invariants only)
 , input var logic [NUM_PORTS-1:0][FIFO_ADDRESS_WIDTH:0]        i_fifoReadPointer
 , input var logic [NUM_PORTS-1:0][FIFO_ADDRESS_WIDTH:0]        i_fifoWritePointer
 , input var logic [NUM_PORTS-1:0][DEPTH-1:0][PACKET_WIDTH-1:0] i_fifoMem
@@ -65,8 +70,8 @@ module routerAssertions
   // {{{ Auxiliary logic
 
   // {{{ Handshakes
-  // A packet enters an input FIFO on `push` and leaves the router on an output
-  // handshake. `forwarded` is the router-level ack seen by the arbiter.
+  // A packet enters an input FIFO on `push`, moves into an output register on
+  // a load, and leaves the router on an output handshake.
 
   logic [NUM_PORTS-1:0] push;
 
@@ -77,35 +82,10 @@ module routerAssertions
 
   always_comb
     outHandshake = i_outValid & i_outReady;
-
-  logic forwarded;
-
-  always_comb
-    forwarded = |outHandshake;
-
-  logic [NUM_PORTS-1:0][PACKET_WIDTH-1:0] outHandshakeSource;
-
-  for (genvar i = 0; i < NUM_PORTS; i++) begin: genOutHandshakeSource
-
-    always_comb
-      outHandshakeSource[i] = outHandshake[i] ? i_outData[i] : '0;
-
-  end: genOutHandshakeSource
-
-  // Packet transferred on whichever output handshakes this cycle (outputs
-  // are proven one-hot, so the OR is an exact mux).
-  logic [PACKET_WIDTH-1:0] forwardedPacket;
-
-  always_comb
-    forwardedPacket = outHandshakeSource[NI]
-                    | outHandshakeSource[NORTH]
-                    | outHandshakeSource[SOUTH]
-                    | outHandshakeSource[EAST]
-                    | outHandshakeSource[WEST];
   // }}} Handshakes
 
   // {{{ Previous-cycle values
-  // Used for stability and grant-hold checks.
+  // Used for stability, grant-hold and work-conserving checks.
 
   logic [NUM_PORTS-1:0] outValid_q;
 
@@ -131,34 +111,49 @@ module routerAssertions
     else
       outData_q <= i_outData;
 
-  logic forwarded_q;
+  logic [NUM_PORTS-1:0] outHandshake_q;
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
-      forwarded_q <= '0;
+      outHandshake_q <= '0;
     else
-      forwarded_q <= forwarded;
+      outHandshake_q <= outHandshake;
 
-  logic forwarded_qq;
-
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      forwarded_qq <= '0;
-    else
-      forwarded_qq <= forwarded_q;
-
-  logic [NUM_PORTS-1:0] grant_q;
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0] grant_q;
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
       grant_q <= '0;
     else
       grant_q <= i_grant;
+
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0] request_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      request_q <= '0;
+    else
+      request_q <= i_request;
+
+  logic [NUM_PORTS-1:0] outputLoad_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      outputLoad_q <= '0;
+    else
+      outputLoad_q <= i_outputLoad;
+
+  logic [NUM_PORTS-1:0] outputPacketIsValid_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      outputPacketIsValid_q <= '0;
+    else
+      outputPacketIsValid_q <= i_outputPacketIsValid;
   // }}} Previous-cycle values
 
   // {{{ Input FIFO occupancy model
   // Reference count of packets held in each input FIFO: +1 on push, -1 on pop.
-  // `hasPacket` is the arbiter request the router should be presenting.
 
   logic [NUM_PORTS-1:0][OCCUPANCY_WIDTH-1:0] occupancy_d, occupancy_q;
   logic [NUM_PORTS-1:0]                      hasPacket;
@@ -180,51 +175,65 @@ module routerAssertions
       hasPacket[i] = (occupancy_q[i] != '0);
 
   end: genOccupancy
-
-  logic [NUM_PORTS-1:0] hasPacket_q;
-
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      hasPacket_q <= '0;
-    else
-      hasPacket_q <= hasPacket;
   // }}} Input FIFO occupancy model
 
+  // {{{ Pops seen per input FIFO
+  // `popByOutput[i][j]` transposes the router's [output][input] pop matrix so
+  // each input FIFO can be checked for being popped by at most one output.
+
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0] popByOutput;
+
+  for (genvar i = 0; i < NUM_PORTS; i++) begin: genPopByOutput
+    for (genvar j = 0; j < NUM_PORTS; j++) begin: genOutput
+
+      always_comb
+        popByOutput[i][j] = i_fifoReadEnByOutput[j][i];
+
+    end: genOutput
+  end: genPopByOutput
+  // }}} Pops seen per input FIFO
+
   // {{{ Arbitration wait counters
-  // Number of acks (forwarded packets) given to other ports while port i has a
-  // packet waiting and is not granted. Bounds the round-robin fairness.
+  // Number of loads output j gives to other inputs while input i is requesting
+  // output j and is not granted. Bounds the round-robin fairness.
 
-  logic [NUM_PORTS-1:0][WAIT_WIDTH-1:0] waitAcks_d, waitAcks_q;
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0][WAIT_WIDTH-1:0] waitLoads_d;
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0][WAIT_WIDTH-1:0] waitLoads_q;
 
-  for (genvar i = 0; i < NUM_PORTS; i++) begin: genWaitAcks
+  for (genvar j = 0; j < NUM_PORTS; j++) begin: genWaitLoads
+    for (genvar i = 0; i < NUM_PORTS; i++) begin: genInput
 
-    always_ff @(posedge i_clk, negedge i_arst_n)
-      if (!i_arst_n)
-        waitAcks_q[i] <= '0;
-      else
-        waitAcks_q[i] <= waitAcks_d[i];
+      always_ff @(posedge i_clk, negedge i_arst_n)
+        if (!i_arst_n)
+          waitLoads_q[j][i] <= '0;
+        else
+          waitLoads_q[j][i] <= waitLoads_d[j][i];
 
-    always_comb
-      if (!hasPacket[i] || i_grant[i])
-        waitAcks_d[i] = '0;
-      else if (forwarded)
-        waitAcks_d[i] = waitAcks_q[i] + 1'b1;
-      else
-        waitAcks_d[i] = waitAcks_q[i];
+      always_comb
+        if (!i_request[j][i] || i_grant[j][i])
+          waitLoads_d[j][i] = '0;
+        else if (i_outputLoad[j])
+          waitLoads_d[j][i] = waitLoads_q[j][i] + 1'b1;
+        else
+          waitLoads_d[j][i] = waitLoads_q[j][i];
 
-  end: genWaitAcks
+    end: genInput
+  end: genWaitLoads
   // }}} Arbitration wait counters
 
   // {{{ Tracked packet (symbolic scoreboard)
   // On a free `i_trackPick`, the packet pushed into port `i_trackPort` is
   // recorded together with the number of packets ahead of it in that FIFO.
   // Each pop of that FIFO moves it one place closer to the head; the pop with
-  // nothing ahead is the tracked packet leaving the router. Because the pick
-  // is free, the proof covers every packet on every port.
+  // nothing ahead moves the tracked packet into the output register of the
+  // output that popped it, and the handshake on that output delivers it.
+  // Because the pick is free, the proof covers every packet on every port.
 
   logic tracking_d, tracking_q;
+  logic inOutput_d, inOutput_q;
   logic pick;
   logic trackedPop;
+  logic trackedDelivered;
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
@@ -234,6 +243,7 @@ module routerAssertions
 
   always_comb
     pick = &{!tracking_q
+          , !inOutput_q
           , i_trackPick
           , push[i_trackPort]
           };
@@ -288,17 +298,55 @@ module routerAssertions
                 , i_fifoReadEn[trackedPort_q]
                 , (ahead_q == '0)
                 };
-  // }}} Tracked packet (symbolic scoreboard)
 
-  // {{{ Arbiter output history
-  logic arbiterPacketIsValid_q;
+  // Output that popped the tracked FIFO (one-hot pop matrix -> index).
+  logic [NUM_PORTS-1:0][PORT_WIDTH-1:0] popOutputTerm;
+
+  for (genvar j = 0; j < NUM_PORTS; j++) begin: genPopOutputTerm
+
+    always_comb
+      popOutputTerm[j] = i_fifoReadEnByOutput[j][trackedPort_q]
+                       ? PORT_WIDTH'(j)
+                       : '0;
+
+  end: genPopOutputTerm
+
+  logic [PORT_WIDTH-1:0] popOutput;
+
+  always_comb
+    popOutput = popOutputTerm[NI]
+              | popOutputTerm[NORTH]
+              | popOutputTerm[SOUTH]
+              | popOutputTerm[EAST]
+              | popOutputTerm[WEST];
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
-      arbiterPacketIsValid_q <= '0;
+      inOutput_q <= '0;
     else
-      arbiterPacketIsValid_q <= i_arbiterPacketIsValid;
-  // }}} Arbiter output history
+      inOutput_q <= inOutput_d;
+
+  logic [PORT_WIDTH-1:0] trackedOutput_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      trackedOutput_q <= '0;
+    else if (trackedPop)
+      trackedOutput_q <= popOutput;
+    else
+      trackedOutput_q <= trackedOutput_q;
+
+  always_comb
+    trackedDelivered = inOutput_q && outHandshake[trackedOutput_q];
+
+  always_comb
+    if (trackedPop)
+      inOutput_d = '1;
+    else if (trackedDelivered)
+      inOutput_d = '0;
+    else
+      inOutput_d = inOutput_q;
+  // }}} Tracked packet (symbolic scoreboard)
 
   // }}} Auxiliary logic
 
@@ -315,17 +363,6 @@ module routerAssertions
   // }}} Stimulus constraints
 
   // {{{ Output interface assertions
-
-  // At most one output presents a packet: a packet is routed to exactly one
-  // direction.
-  logic assert_outValidOneHot;
-
-  always_comb
-    assert_outValidOneHot = &{i_arst_n
-                            , !$onehot0(i_outValid)
-                            };
-
-  outValidOneHot: assert property (@(posedge i_clk) !assert_outValidOneHot);
 
   // Valid/ready: once presented, an output holds valid and data stable until
   // the downstream accepts it.
@@ -344,19 +381,6 @@ module routerAssertions
       assert property (@(posedge i_clk) !assert_outStableWhileStalled);
 
   end: genAssertOutStable
-
-  // A packet is never forwarded on two consecutive cycles: the registered
-  // output valid plus registered ack give a 1-packet-per-2-cycles throughput.
-  logic assert_noBackToBackForward;
-
-  always_comb
-    assert_noBackToBackForward = &{i_arst_n
-                                , forwarded
-                                , forwarded_q
-                                };
-
-  noBackToBackForward:
-    assert property (@(posedge i_clk) !assert_noBackToBackForward);
 
   // }}} Output interface assertions
 
@@ -458,20 +482,19 @@ module routerAssertions
 
   // {{{ Input FIFO assertions
 
-  // Every forwarded packet pops exactly one input FIFO, and nothing is popped
-  // without a forward (no loss, no duplication, no spurious packets).
-  logic assert_forwardPopsOneFifo;
-
-  always_comb
-    assert_forwardPopsOneFifo = &{i_arst_n
-                                , !$onehot0(i_fifoReadEn)
-                                  || ((|i_fifoReadEn) != forwarded)
-                                };
-
-  forwardPopsOneFifo:
-    assert property (@(posedge i_clk) !assert_forwardPopsOneFifo);
-
   for (genvar i = 0; i < NUM_PORTS; i++) begin: genAssertFifo
+
+    // A FIFO head requests one output, so at most one output pops it (no
+    // duplication).
+    logic assert_fifoPoppedByOneOutput;
+
+    always_comb
+      assert_fifoPoppedByOneOutput = &{i_arst_n
+                                     , !$onehot0(popByOutput[i])
+                                     };
+
+    fifoPoppedByOneOutput:
+      assert property (@(posedge i_clk) !assert_fifoPoppedByOneOutput);
 
     // A FIFO is only popped while it holds a packet.
     logic assert_popOnlyNonEmpty;
@@ -500,61 +523,84 @@ module routerAssertions
 
   end: genAssertFifo
 
+  // Every output load pops exactly one input FIFO, and nothing is popped
+  // without a load (no loss, no duplication, no spurious packets).
+  for (genvar j = 0; j < NUM_PORTS; j++) begin: genAssertLoadPops
+
+    logic assert_loadPopsOneFifo;
+
+    always_comb
+      assert_loadPopsOneFifo =
+        &{i_arst_n
+        , !$onehot0(i_fifoReadEnByOutput[j])
+          || ((|i_fifoReadEnByOutput[j]) != i_outputLoad[j])
+        };
+
+    loadPopsOneFifo:
+      assert property (@(posedge i_clk) !assert_loadPopsOneFifo);
+
+  end: genAssertLoadPops
+
   // }}} Input FIFO assertions
 
   // {{{ Arbitration assertions
 
-  logic assert_grantOneHot;
+  for (genvar j = 0; j < NUM_PORTS; j++) begin: genAssertArbiter
 
-  always_comb
-    assert_grantOneHot = &{i_arst_n
-                        , !$onehot0(i_grant)
-                        };
-
-  grantOneHot: assert property (@(posedge i_clk) !assert_grantOneHot);
-
-  // A grant to a port that still has a packet is held until that packet is
-  // forwarded, so the registered output never sees its packet change.
-  logic assert_grantHeldUntilAck;
-
-  always_comb
-    assert_grantHeldUntilAck = &{i_arst_n
-                              , (grant_q != '0)
-                              , |(grant_q & hasPacket_q)
-                              , !forwarded_q
-                              , (i_grant != grant_q)
-                              };
-
-  grantHeldUntilAck:
-    assert property (@(posedge i_clk) !assert_grantHeldUntilAck);
-
-  // Round-robin fairness: a waiting port is granted before more than
-  // NUM_PORTS-1 other packets are forwarded.
-  for (genvar i = 0; i < NUM_PORTS; i++) begin: genAssertFairness
-
-    logic assert_roundRobinFair;
+    logic assert_grantOneHot;
 
     always_comb
-      assert_roundRobinFair =
-        &{i_arst_n
-        , (waitAcks_q[i] > WAIT_WIDTH'(NUM_PORTS - 1))
-        };
+      assert_grantOneHot = &{i_arst_n
+                          , !$onehot0(i_grant[j])
+                          };
 
-    roundRobinFair: assert property (@(posedge i_clk) !assert_roundRobinFair);
+    grantOneHot: assert property (@(posedge i_clk) !assert_grantOneHot);
 
-    // Starvation freedom at the bound the RTL actually meets: the mask lags
-    // the grant by one ack, so a port can be granted twice in a row.
-    logic assert_starvationFree;
+    // A grant to an input still requesting this output is held until its
+    // packet is loaded, so a stalled output never sees its packet change.
+    logic assert_grantHeldUntilLoad;
 
     always_comb
-      assert_starvationFree =
-        &{i_arst_n
-        , (waitAcks_q[i] > WAIT_WIDTH'(2 * (NUM_PORTS - 1)))
-        };
+      assert_grantHeldUntilLoad = &{i_arst_n
+                                 , (grant_q[j] != '0)
+                                 , |(grant_q[j] & request_q[j])
+                                 , !outputLoad_q[j]
+                                 , (i_grant[j] != grant_q[j])
+                                 };
 
-    starvationFree: assert property (@(posedge i_clk) !assert_starvationFree);
+    grantHeldUntilLoad:
+      assert property (@(posedge i_clk) !assert_grantHeldUntilLoad);
 
-  end: genAssertFairness
+    for (genvar i = 0; i < NUM_PORTS; i++) begin: genAssertFairness
+
+      // Round-robin fairness: an input waiting for output j is granted before
+      // more than NUM_PORTS-1 other packets are loaded into output j.
+      logic assert_roundRobinFair;
+
+      always_comb
+        assert_roundRobinFair =
+          &{i_arst_n
+          , (waitLoads_q[j][i] > WAIT_WIDTH'(NUM_PORTS - 1))
+          };
+
+      roundRobinFair:
+        assert property (@(posedge i_clk) !assert_roundRobinFair);
+
+      // Starvation freedom at a looser bound.
+      logic assert_starvationFree;
+
+      always_comb
+        assert_starvationFree =
+          &{i_arst_n
+          , (waitLoads_q[j][i] > WAIT_WIDTH'(2 * (NUM_PORTS - 1)))
+          };
+
+      starvationFree:
+        assert property (@(posedge i_clk) !assert_starvationFree);
+
+    end: genAssertFairness
+
+  end: genAssertArbiter
 
   // }}} Arbitration assertions
 
@@ -579,24 +625,6 @@ module routerAssertions
       assert property (@(posedge i_clk) !assert_occupancyMatchesPointers);
 
   end: genAssertOccupancyModel
-
-  // Helper invariant: a valid output register holds the packet the arbiter is
-  // still presenting (the granted FIFO head is not popped until forwarded).
-  for (genvar i = 0; i < NUM_PORTS; i++) begin: genAssertOutMatchesArbiter
-
-    logic assert_outMatchesArbiter;
-
-    always_comb
-      assert_outMatchesArbiter =
-        &{i_arst_n
-        , i_outValid[i]
-        , !(i_arbiterPacketIsValid && (i_outData[i] == i_arbiterPacket))
-        };
-
-    outMatchesArbiter:
-      assert property (@(posedge i_clk) !assert_outMatchesArbiter);
-
-  end: genAssertOutMatchesArbiter
 
   // Helper invariant: the tracked packet sits in FIFO memory `ahead` slots
   // after the read pointer.
@@ -628,14 +656,31 @@ module routerAssertions
 
   trackedInFifo: assert property (@(posedge i_clk) !assert_trackedInFifo);
 
-  // End to end: the tracked packet leaves the router unmodified, in FIFO order.
+  // The tracked packet is loaded into an output register unmodified, in FIFO
+  // order.
+  logic assert_trackedLoadIntegrity;
+
+  always_comb
+    assert_trackedLoadIntegrity =
+      &{i_arst_n
+      , trackedPop
+      , (i_outputPacket[popOutput] != trackedPacket_q)
+      };
+
+  trackedLoadIntegrity:
+    assert property (@(posedge i_clk) !assert_trackedLoadIntegrity);
+
+  // While in an output register the tracked packet is presented unmodified
+  // until the downstream accepts it, so it leaves the router intact.
   logic assert_trackedPacketIntegrity;
 
   always_comb
-    assert_trackedPacketIntegrity = &{i_arst_n
-                                    , trackedPop
-                                    , (forwardedPacket != trackedPacket_q)
-                                    };
+    assert_trackedPacketIntegrity =
+      &{i_arst_n
+      , inOutput_q
+      , !(i_outValid[trackedOutput_q]
+          && (i_outData[trackedOutput_q] == trackedPacket_q))
+      };
 
   trackedPacketIntegrity:
     assert property (@(posedge i_clk) !assert_trackedPacketIntegrity);
@@ -646,34 +691,50 @@ module routerAssertions
   // With starvationFree, these imply every packet is delivered as long as
   // the downstream keeps accepting.
 
-  // A packet waiting in any FIFO is presented by the arbiter next cycle,
-  // unless a pop just happened.
-  logic assert_arbiterWorkConserving;
+  for (genvar j = 0; j < NUM_PORTS; j++) begin: genAssertWorkConserving
 
-  always_comb
-    assert_arbiterWorkConserving =
-      &{i_arst_n
-      , |hasPacket_q
-      , !forwarded_q
-      , !i_arbiterPacketIsValid
-      };
+    // An input requesting output j is presented by its arbiter next cycle,
+    // unless output j just loaded a packet.
+    logic assert_arbiterWorkConserving;
 
-  arbiterWorkConserving:
-    assert property (@(posedge i_clk) !assert_arbiterWorkConserving);
+    always_comb
+      assert_arbiterWorkConserving = &{i_arst_n
+                                     , |request_q[j]
+                                     , !outputLoad_q[j]
+                                     , !i_outputPacketIsValid[j]
+                                     };
 
-  // A packet presented by the arbiter reaches a registered output next cycle,
-  // unless it was just forwarded.
-  logic assert_outputWorkConserving;
+    arbiterWorkConserving:
+      assert property (@(posedge i_clk) !assert_arbiterWorkConserving);
 
-  always_comb
-    assert_outputWorkConserving = &{i_arst_n
-                                  , arbiterPacketIsValid_q
-                                  , !forwarded_q
-                                  , !(|i_outValid)
-                                  };
+    // A presented packet is loaded into an empty output register, so the
+    // output is valid next cycle.
+    logic assert_outputWorkConserving;
 
-  outputWorkConserving:
-    assert property (@(posedge i_clk) !assert_outputWorkConserving);
+    always_comb
+      assert_outputWorkConserving = &{i_arst_n
+                                    , outputPacketIsValid_q[j]
+                                    , !outValid_q[j]
+                                    , !i_outValid[j]
+                                    };
+
+    outputWorkConserving:
+      assert property (@(posedge i_clk) !assert_outputWorkConserving);
+
+    // No bubble: a presented packet is loaded in the same cycle the output
+    // register is emptied, so back-to-back packets forward every cycle.
+    logic assert_noBubble;
+
+    always_comb
+      assert_noBubble = &{i_arst_n
+                        , outputPacketIsValid_q[j]
+                        , outHandshake_q[j]
+                        , !i_outValid[j]
+                        };
+
+    noBubble: assert property (@(posedge i_clk) !assert_noBubble);
+
+  end: genAssertWorkConserving
 
   // }}} Work-conserving assertions
 
@@ -688,6 +749,15 @@ module routerAssertions
       cover_outHandshake = outHandshake[i];
 
     outHandshakeSeen: cover property (@(posedge i_clk) cover_outHandshake);
+
+    // Each output can forward packets on consecutive cycles (peak throughput
+    // of one packet per cycle per output).
+    logic cover_peakThroughput;
+
+    always_comb
+      cover_peakThroughput = outHandshake[i] && outHandshake_q[i];
+
+    peakThroughput: cover property (@(posedge i_clk) cover_peakThroughput);
 
     // Each input FIFO can fill and apply back-pressure.
     logic cover_inFifoFull;
@@ -708,21 +778,31 @@ module routerAssertions
   allPortsContending:
     cover property (@(posedge i_clk) cover_allPortsContending);
 
+  // Two outputs forward in the same cycle (parallel arbitration).
+  logic cover_parallelForward;
+
+  always_comb
+    cover_parallelForward = !$onehot0(outHandshake);
+
+  parallelForward: cover property (@(posedge i_clk) cover_parallelForward);
+
+  // All five outputs forward in the same cycle.
+  logic cover_allOutputsForward;
+
+  always_comb
+    cover_allOutputsForward = &outHandshake;
+
+  allOutputsForward:
+    cover property (@(posedge i_clk) cover_allOutputsForward);
+
   // A tracked packet is delivered.
   logic cover_trackedDelivered;
 
   always_comb
-    cover_trackedDelivered = trackedPop;
+    cover_trackedDelivered = trackedDelivered;
 
-  trackedDelivered: cover property (@(posedge i_clk) cover_trackedDelivered);
-
-  // Peak throughput: forwards two cycles apart.
-  logic cover_peakThroughput;
-
-  always_comb
-    cover_peakThroughput = forwarded && forwarded_qq;
-
-  peakThroughput: cover property (@(posedge i_clk) cover_peakThroughput);
+  trackedDeliveredSeen:
+    cover property (@(posedge i_clk) cover_trackedDelivered);
 
   // }}} Cover properties
 

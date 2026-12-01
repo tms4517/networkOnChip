@@ -77,28 +77,47 @@ module routerTb
   , .i_westReady  (outReady[WEST])
   );
 
-  // White-box taps into the router's arbiter and input FIFOs. The FIFO
-  // pointers/memory are only used by helper invariants that make the
-  // data-integrity proof inductive.
-  logic [NUM_PORTS-1:0] grant;
+  // White-box taps into the router's per-output arbiters and input FIFOs.
+  // Index [j][i] is output j, input FIFO i. The FIFO pointers/memory are only
+  // used by helper invariants that make the data-integrity proof inductive.
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0] grant;
+
+  for (genvar j = 0; j < NUM_PORTS; j++) begin: genGrantTap
+
+    always_comb
+      grant[j] = u_dut.genOutput[j].u_arbiter.grant;
+
+  end: genGrantTap
+
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0] request;
 
   always_comb
-    grant = u_dut.u_arbiter.grant;
+    request = u_dut.requestToOutput;
+
+  logic [NUM_PORTS-1:0][NUM_PORTS-1:0] fifoReadEnByOutput;
+
+  always_comb
+    fifoReadEnByOutput = u_dut.fifoReadEnByOutput;
 
   logic [NUM_PORTS-1:0] fifoReadEn;
 
   always_comb
     fifoReadEn = u_dut.fifoReadEn;
 
-  logic [PACKET_WIDTH-1:0] arbiterPacket;
+  logic [NUM_PORTS-1:0] outputLoad;
 
   always_comb
-    arbiterPacket = u_dut.packet;
+    outputLoad = u_dut.outputLoad;
 
-  logic arbiterPacketIsValid;
+  logic [NUM_PORTS-1:0][PACKET_WIDTH-1:0] outputPacket;
 
   always_comb
-    arbiterPacketIsValid = u_dut.packetIsValid;
+    outputPacket = u_dut.outputPacket;
+
+  logic [NUM_PORTS-1:0] outputPacketIsValid;
+
+  always_comb
+    outputPacketIsValid = u_dut.outputPacketIsValid;
 
   localparam int unsigned DEPTH = 1 << FIFO_ADDRESS_WIDTH;
 
@@ -173,9 +192,12 @@ module routerTb
   , .i_outValid             (outValid)
   , .i_outReady             (outReady)
   , .i_grant                (grant)
+  , .i_request              (request)
+  , .i_fifoReadEnByOutput   (fifoReadEnByOutput)
   , .i_fifoReadEn           (fifoReadEn)
-  , .i_arbiterPacket        (arbiterPacket)
-  , .i_arbiterPacketIsValid (arbiterPacketIsValid)
+  , .i_outputLoad           (outputLoad)
+  , .i_outputPacket         (outputPacket)
+  , .i_outputPacketIsValid  (outputPacketIsValid)
   , .i_fifoReadPointer      (fifoReadPointer)
   , .i_fifoWritePointer     (fifoWritePointer)
   , .i_fifoMem              (fifoMem)

@@ -3,25 +3,26 @@
 
 // It receives packets from a Network Interface (NI) and neighboring routers
 // if their respective `i_<>Valid` signal is asserted and stores them in FIFOs.
-// The `fifoHasPacket[x]` signal is asserted to indicate to an arbiter that
-// the FIFO has received a packet.
+// The `fifoHasPacket[x]` signal is asserted when the FIFO holds a packet.
 
-// The arbiter selects one of the input FIFOs that has a packet following a
-// round-robin scheme and outputs the selected packet, a `packetIsValid` signal
-// and asserts the corresponding `fifoReadEn` signal to pop the FIFO.
+// The head packet of every input FIFO is decoded with a basic XY routing
+// algorithm: the packet moves East/West until it reaches the destination
+// column, then North/South until it reaches the destination row, then to the
+// local NI. The decode raises a request to exactly one output port.
 
-// The router decodes the packets' destination coordinates and forwards it to a
-// neighboring router based on a basic XY routing algorithm.
-// If the packet's destination matches the current router's coordinates,
-// it forwards the packet to the local NI.
+// Each output port has its own `arbiter`, which grants one of the input FIFOs
+// requesting that output following a round-robin scheme and muxes the granted
+// FIFO head onto the output (a 5x5 crossbar). The five outputs arbitrate in
+// parallel, so packets heading to different outputs are forwarded in the same
+// cycle and a stalled output only blocks the inputs waiting for it.
 
-// The forwarding is done by asserting the corresponding `o_<>Valid` signal and
-// placing the packet on the `o_<>` bus. A handshake occurs when the
+// The granted packet is loaded into the output register whenever the register
+// is empty or is being emptied by a downstream handshake in the same cycle, so
+// each output forwards one packet per cycle. A load pops the granted FIFO.
+// The packet is presented by asserting the corresponding `o_<>Valid` signal
+// and placing the packet on the `o_<>` bus. A handshake occurs when the
 // corresponding `i_<>Ready` signal from the neighboring router or NI is also
 // asserted.
-
-// When a packet is forwarded the arbiter is informed via the `packetForwarded`
-// signal so it can select the next packet to forward.
 
 `default_nettype none
 
@@ -230,10 +231,10 @@ module router
   );
   // }}} Buffer inputs
 
-  // {{{ Arbitrate between input FIFOs
-  logic                                         packetForwarded;
-  logic                                         packetIsValid;
-  logic [PACKET_WIDTH-1:0]                      packet;
+  // {{{ Gather input FIFOs
+  // Pack the five input FIFOs into arrays indexed by `ty_DIRECTION` so the
+  // route decode and crossbar can be repeated per port.
+
   logic [NUM_INPUT_FIFOS-1:0]                   fifoHasPacket;
   logic [NUM_INPUT_FIFOS-1:0]                   fifoReadEn;
   logic [NUM_INPUT_FIFOS-1:0][PACKET_WIDTH-1:0] fifoReadData;
@@ -282,183 +283,190 @@ module router
 
   always_comb
     westFifoReadEn  = fifoReadEn[WEST];
+  // }}} Gather input FIFOs
 
-  arbiter
-  #(.PACKET_WIDTH (PACKET_WIDTH)
-  ) u_arbiter
-  ( .i_clk
-  , .i_arst_n
-  , .i_fifoHasPacket (fifoHasPacket)
-  , .i_fifoReadData  (fifoReadData)
-  , .i_arbiterReady  (packetForwarded)
-  , .o_fifoReadEn    (fifoReadEn)
-  , .o_packet        (packet)
-  , .o_packetIsValid (packetIsValid)
-  );
-  // }}} Arbitrate between input FIFOs
+  // {{{ XY route decode
+  // Each input FIFO head requests exactly one output. Destination column
+  // occupies packet[COORD_WIDTH-1:0], destination row occupies
+  // packet[2*COORD_WIDTH-1:COORD_WIDTH]. The packet moves East/West until it
+  // reaches the destination column, then North/South, then to the local NI.
+  // `outputRequest[i][j]` is input FIFO i requesting output j.
 
-  // {{{ Decode destination coordinates from incoming packet
-  // Destination column occupies packet[COORD_WIDTH-1:0], destination row
-  // occupies packet[2*COORD_WIDTH-1:COORD_WIDTH].
-  logic [COORD_WIDTH-1:0] destinationRow, destinationCol;
+  logic [NUM_INPUT_FIFOS-1:0][NUM_INPUT_FIFOS-1:0] outputRequest;
 
-  always_comb
-    destinationRow = packet[2*COORD_WIDTH-1 -: COORD_WIDTH];
+  for (genvar i = 0; i < NUM_INPUT_FIFOS; i++) begin: genRouteDecode
 
-  always_comb
-    destinationCol = packet[COORD_WIDTH-1 -: COORD_WIDTH];
-  // }}} Decode destination coordinates from incoming packet
+    logic [COORD_WIDTH-1:0] destinationRow, destinationCol;
 
-  // {{{ Router coordinates match destination coordinates
-  logic isDestination;
-  logic niValid;
+    always_comb
+      destinationRow = fifoReadData[i][2*COORD_WIDTH-1 -: COORD_WIDTH];
 
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_ni <= '0;
-    else
-      o_ni <= niValid ? packet : '0;
+    always_comb
+      destinationCol = fifoReadData[i][COORD_WIDTH-1 -: COORD_WIDTH];
 
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_niValid <= '0;
-    else
-      o_niValid <= niValid && !(o_niValid && i_niReady);
+    always_comb
+      outputRequest[i][NI] =
+        &{fifoHasPacket[i]
+        , (destinationRow == ROUTER_ROW)
+        , (destinationCol == ROUTER_COL)
+        };
 
-  always_comb
-    isDestination = (destinationRow == ROUTER_ROW)
-                    && (destinationCol == ROUTER_COL);
+    // For edge routers some comparisons are always false (optimized away by
+    // synthesis).
+    /* verilator lint_off CMPCONST */
+    /* verilator lint_off UNSIGNED */
+    always_comb
+      outputRequest[i][EAST] = fifoHasPacket[i]
+                            && (destinationCol > ROUTER_COL);
 
-  always_comb
-    niValid = isDestination && packetIsValid;
-  // }}} Router coordinates match destination coordinates
+    always_comb
+      outputRequest[i][WEST] = fifoHasPacket[i]
+                            && (destinationCol < ROUTER_COL);
 
-  // {{{ Forward packets to neighboring routers
-  // The packet moves horizontally until it reaches the correct column, then
-  // moves vertically to the correct row.
-  logic [PACKET_WIDTH-1:0] eastPacket, westPacket, northPacket, southPacket;
-  logic                    eastValid, westValid, northValid, southValid;
+    always_comb
+      outputRequest[i][SOUTH] = &{fifoHasPacket[i]
+                                , (destinationCol == ROUTER_COL)
+                                , (destinationRow > ROUTER_ROW)
+                                };
 
-  // {{{ East output
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_east <= '0;
-    else
-      o_east <= eastPacket;
+    always_comb
+      outputRequest[i][NORTH] = &{fifoHasPacket[i]
+                                , (destinationCol == ROUTER_COL)
+                                , (destinationRow < ROUTER_ROW)
+                                };
+    /* verilator lint_on UNSIGNED */
+    /* verilator lint_on CMPCONST */
 
-  always_comb
-    eastPacket = eastValid ? packet : '0;
+  end: genRouteDecode
 
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_eastValid <= '0;
-    else
-      o_eastValid <= eastValid && !(o_eastValid && i_eastReady);
+  // Transpose so each output's arbiter sees the input FIFOs requesting it.
+  logic [NUM_INPUT_FIFOS-1:0][NUM_INPUT_FIFOS-1:0] requestToOutput;
 
-  // For edge routers at max column (GRID_WIDTH-1), comparison is always false
-  // (optimized away by synthesis).
-  /* verilator lint_off CMPCONST */
-  always_comb
-    eastValid = &{!isDestination
-                , packetIsValid
-                , destinationCol > ROUTER_COL
-                };
-  /* verilator lint_on CMPCONST */
-  // }}} East output
+  for (genvar j = 0; j < NUM_INPUT_FIFOS; j++) begin: genRequestToOutput
+    for (genvar i = 0; i < NUM_INPUT_FIFOS; i++) begin: genInput
 
-  // {{{ West output
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_west <= '0;
-    else
-      o_west <= westPacket;
+      always_comb
+        requestToOutput[j][i] = outputRequest[i][j];
+
+    end: genInput
+  end: genRequestToOutput
+  // }}} XY route decode
+
+  // {{{ Gather output readys
+  logic [NUM_INPUT_FIFOS-1:0] outputReady;
 
   always_comb
-    westPacket = westValid ? packet : '0;
-
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_westValid <= '0;
-    else
-      o_westValid <= westValid && !(o_westValid && i_westReady);
-
-  // For edge routers at column 0, comparison is always false
-  // (optimized away by synthesis).
-  /* verilator lint_off UNSIGNED */
-  always_comb
-    westValid = &{!isDestination
-                , packetIsValid
-                , destinationCol < ROUTER_COL
-                };
-  /* verilator lint_on UNSIGNED */
-  // }}} West output
-
-  // {{{ South output
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_south <= '0;
-    else
-      o_south <= southPacket;
+    outputReady[NI] = i_niReady;
 
   always_comb
-    southPacket = southValid ? packet : '0;
-
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_southValid <= '0;
-    else
-      o_southValid <= southValid && !(o_southValid && i_southReady);
-
-  // For edge routers at max row (GRID_WIDTH-1), comparison is always false
-  // (optimized away by synthesis).
-  /* verilator lint_off CMPCONST */
-  always_comb
-    southValid =  &{!isDestination
-                  , packetIsValid
-                  , destinationCol == ROUTER_COL
-                  , destinationRow > ROUTER_ROW
-                  };
-  /* verilator lint_on CMPCONST */
-  // }}} South output
-
-  // {{{ North output
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_north <= '0;
-    else
-      o_north <= northPacket;
+    outputReady[NORTH] = i_northReady;
 
   always_comb
-    northPacket = northValid ? packet : '0;
-
-  always_ff @(posedge i_clk, negedge i_arst_n)
-    if (!i_arst_n)
-      o_northValid <= '0;
-    else
-      o_northValid <= northValid && !(o_northValid && i_northReady);
-
-  // For edge routers at row 0, comparison is always false
-  // (optimized away by synthesis).
-  /* verilator lint_off UNSIGNED */
-  always_comb
-    northValid = &{!isDestination
-                  , packetIsValid
-                  , destinationCol == ROUTER_COL
-                  , destinationRow < ROUTER_ROW
-                  };
-  /* verilator lint_on UNSIGNED */
-  // }}} North output
+    outputReady[SOUTH] = i_southReady;
 
   always_comb
-    // Ack the arbiter only when a packet transfer actually occurs on a
-    // registered output valid/ready interface in this cycle.
-    packetForwarded = |{o_eastValid && i_eastReady
-                      , o_westValid && i_westReady
-                      , o_northValid && i_northReady
-                      , o_southValid && i_southReady
-                      , o_niValid && i_niReady
+    outputReady[EAST] = i_eastReady;
+
+  always_comb
+    outputReady[WEST] = i_westReady;
+  // }}} Gather output readys
+
+  // {{{ Per-output arbitration and output register
+  // Each output has its own arbiter (one slice of the 5x5 crossbar) and output
+  // register. The granted packet is loaded when the register is empty or is
+  // being emptied by a downstream handshake in the same cycle, so an output
+  // forwards one packet per cycle while the downstream keeps accepting.
+  // `fifoReadEnByOutput[j][i]` is output j popping input FIFO i.
+
+  logic [NUM_INPUT_FIFOS-1:0][NUM_INPUT_FIFOS-1:0] fifoReadEnByOutput;
+  logic [NUM_INPUT_FIFOS-1:0][PACKET_WIDTH-1:0]    outputPacket;
+  logic [NUM_INPUT_FIFOS-1:0]                      outputPacketIsValid;
+  logic [NUM_INPUT_FIFOS-1:0]                      outputLoad;
+  logic [NUM_INPUT_FIFOS-1:0][PACKET_WIDTH-1:0]    outputData_q;
+  logic [NUM_INPUT_FIFOS-1:0]                      outputValid_q;
+
+  for (genvar j = 0; j < NUM_INPUT_FIFOS; j++) begin: genOutput
+
+    arbiter
+    #(.PACKET_WIDTH (PACKET_WIDTH)
+    ) u_arbiter
+    ( .i_clk
+    , .i_arst_n
+    , .i_request       (requestToOutput[j])
+    , .i_fifoReadData  (fifoReadData)
+    , .i_load          (outputLoad[j])
+    , .o_fifoReadEn    (fifoReadEnByOutput[j])
+    , .o_packet        (outputPacket[j])
+    , .o_packetIsValid (outputPacketIsValid[j])
+    );
+
+    always_comb
+      outputLoad[j] = outputPacketIsValid[j]
+                    && (!outputValid_q[j] || outputReady[j]);
+
+    always_ff @(posedge i_clk)
+      if (outputLoad[j])
+        outputData_q[j] <= outputPacket[j];
+      else
+        outputData_q[j] <= outputData_q[j];
+
+    always_ff @(posedge i_clk, negedge i_arst_n)
+      if (!i_arst_n)
+        outputValid_q[j] <= '0;
+      else if (outputLoad[j])
+        outputValid_q[j] <= '1;
+      else if (outputReady[j])
+        outputValid_q[j] <= '0;
+      else
+        outputValid_q[j] <= outputValid_q[j];
+
+  end: genOutput
+
+  // A FIFO head requests exactly one output, so at most one output pops it.
+  for (genvar i = 0; i < NUM_INPUT_FIFOS; i++) begin: genFifoReadEn
+
+    always_comb
+      fifoReadEn[i] = |{fifoReadEnByOutput[NI][i]
+                      , fifoReadEnByOutput[NORTH][i]
+                      , fifoReadEnByOutput[SOUTH][i]
+                      , fifoReadEnByOutput[EAST][i]
+                      , fifoReadEnByOutput[WEST][i]
                       };
-  // }}} Forward packets to neighboring routers
+
+  end: genFifoReadEn
+  // }}} Per-output arbitration and output register
+
+  // {{{ Drive output ports
+  always_comb
+    o_ni = outputData_q[NI];
+
+  always_comb
+    o_niValid = outputValid_q[NI];
+
+  always_comb
+    o_north = outputData_q[NORTH];
+
+  always_comb
+    o_northValid = outputValid_q[NORTH];
+
+  always_comb
+    o_south = outputData_q[SOUTH];
+
+  always_comb
+    o_southValid = outputValid_q[SOUTH];
+
+  always_comb
+    o_east = outputData_q[EAST];
+
+  always_comb
+    o_eastValid = outputValid_q[EAST];
+
+  always_comb
+    o_west = outputData_q[WEST];
+
+  always_comb
+    o_westValid = outputValid_q[WEST];
+  // }}} Drive output ports
 
 endmodule
 
