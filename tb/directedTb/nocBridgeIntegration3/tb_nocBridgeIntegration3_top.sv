@@ -264,7 +264,7 @@ module tb_nocBridgeIntegration3_top
       if (per_awvalid)
         awaddr_q <= per_awaddr;
       if (per_wvalid)
-        slave_reg[awaddr_q[3:2]] <= per_wdata;
+        slave_reg[per_awvalid ? per_awaddr[3:2] : awaddr_q[3:2]] <= per_wdata;
       if (per_wvalid)
         bpending_q <= 1'b1;
       else if (per_bvalid && per_bready)
