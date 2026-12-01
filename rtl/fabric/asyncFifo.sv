@@ -33,6 +33,12 @@ module asyncFifo
 , output var logic              o_empty
 );
 
+  // The full flag slices readGraySyncW_q2[ADDR_W-2:0], so ADDR_W must be >= 2.
+  if (ADDR_W < 2)
+  begin: genAddrWidthCheck
+    $error("asyncFifo: ADDR_W must be >= 2");
+  end: genAddrWidthCheck
+
   // Pointers carry one extra MSB above the address bits to disambiguate the
   // full and empty conditions.
   logic [ADDR_W:0] writeBin_q, writeGray_q;
