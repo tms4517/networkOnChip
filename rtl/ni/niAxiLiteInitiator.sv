@@ -89,6 +89,8 @@ module niAxiLiteInitiator
   // }}} FSM state definition
 
   // {{{ New-transaction arbitration (read priority)
+  // TODO: Reads always win, so a manager issuing back-to-back reads can starve
+  // its own pending write. Consider alternating priority when both are pending.
   logic readReq, writeReq;
 
   always_comb
