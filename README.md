@@ -23,8 +23,11 @@ repository developed from rudimentary ideas to a deployable IP.
 
 - 2D-Mesh topology with deterministic XY routing.
 - Square mesh: `GRID_WIDTH` x `GRID_WIDTH` routers, with `GRID_WIDTH` configurable.
-- Each router has a round-robin arbiter, so every input port of a router gets a
-  fair share of its output.
+- Each router output has its own round-robin arbiter (a 5x5 crossbar), so
+  packets heading to different outputs are forwarded in the same cycle and
+  every input competing for an output gets a fair share of it.
+- Each router output forwards one packet per cycle (up to 5 packets per cycle
+  per router).
 - Each router input has a FIFO whose depth is set by `FIFO_ADDRESS_WIDTH`.
 - Mesh fabric is independent of Initiator & Target communication protocol.
 - Mesh fabric payload width (`PAYLOAD_WIDTH`) is sized to the widest
@@ -200,12 +203,14 @@ compile with `--assert`. It checks VALID and payload stability, no X on VALID or
 RDATA, and legal responses, and covers a handshake on each of the five
 channels. APB and AHB handshakes are checked procedurally in the C++ drivers.
 
-**Formal.** The `router` (arbiter, round-robin arbiter and five input FIFOs) is
+**Formal.** The `router` (five per-output arbiters with their round-robin
+arbiters, and five input FIFOs) is
 proven with JasperGold for every input sequence: packets, valids and downstream
 readys are left unconstrained. Proven properties cover valid/ready output
 behaviour, XY routing on every output, no packet loss, duplication or
-corruption (via a symbolic tracked packet), round-robin fairness and forward
-progress. The property list and results are in
+corruption (via a symbolic tracked packet), per-output round-robin fairness and
+forward progress at one packet per cycle per output. The property list and
+results are in
 [router_fv_plan.md](tb/formal/router/router_fv_plan.md).
 
 See: [Verification wiki](https://github.com/tms4517/networkOnChip/wiki/Verification)
