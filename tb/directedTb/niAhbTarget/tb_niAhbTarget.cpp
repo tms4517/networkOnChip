@@ -3,6 +3,8 @@
 // correctly drives AHB-Lite transactions to its local slave.
 // Also tests read transactions: injects a read request and checks that
 // the response packet carrying HRDATA arrives back at the source router.
+// Writes are non-posted: each write must return a response packet with
+// HWRITE echoed and HRESP = OKAY.
 
 #include <cstdlib>
 #include <cstring>
@@ -159,7 +161,7 @@ int main(int argc, char **argv, char **env) {
   int current_test = 0;
   int tests_passed = 0;
 
-  enum Phase { PH_IDLE, PH_INJECT, PH_WAIT_ACCEPT, PH_WAIT_AHB, PH_WAIT_RESP, PH_DRAIN };
+  enum Phase { PH_IDLE, PH_INJECT, PH_WAIT_ACCEPT, PH_WAIT_RESP, PH_DRAIN };
   Phase phase = PH_IDLE;
   vluint64_t phase_start = 0;
 
@@ -212,15 +214,10 @@ int main(int argc, char **argv, char **env) {
           case PH_WAIT_ACCEPT:
             // Wait for source router to accept the packet
             if (dut->o_srcNiToRouterReady) {
-              // Packet accepted, deassert valid next cycle
+              // Packet accepted, deassert valid next cycle, then wait for the
+              // response packet at the source router (reads and writes).
               dut->i_srcNiToRouterValid = 0;
-              if (t.req.hwrite) {
-                // For writes: wait for the AHB transaction to complete
-                phase = PH_WAIT_AHB;
-              } else {
-                // For reads: wait for response packet at source router
-                phase = PH_WAIT_RESP;
-              }
+              phase = PH_WAIT_RESP;
               phase_start = posedge_cnt;
             } else if ((posedge_cnt - phase_start) > TIMEOUT_CYCLES) {
               std::cout << "  FAIL: Timeout waiting for source router to accept packet"
@@ -231,33 +228,31 @@ int main(int argc, char **argv, char **env) {
             }
             break;
 
-          case PH_WAIT_AHB:
-            // For writes: wait for the AHB access to appear then complete.
-            // We look for the moment HSEL goes low again (transaction done).
-            if ((posedge_cnt - phase_start) > TIMEOUT_CYCLES) {
-              std::cout << "  FAIL: Timeout waiting for AHB write to complete"
-                        << std::endl;
-              m_trace->close();
-              delete dut;
-              return EXIT_FAILURE;
-            }
-            if ((posedge_cnt - phase_start) > 5 && !dut->o_hsel) {
-              // Transaction has completed
-              std::cout << "  PASS: Write transaction completed" << std::endl;
-              tests_passed++;
-              current_test++;
-              phase = PH_IDLE;
-            }
-            break;
-
           case PH_WAIT_RESP:
-            // For reads: wait for response packet at source NI
+            // Wait for the response packet at source NI
             if (dut->o_srcRouterToNiValid) {
               NocPacket resp = unpackPacket(dut->o_srcRouterToNi.data());
+              bool hresp = getBits(dut->o_srcRouterToNi.data(), 8, 1);
+
+              if (t.req.hwrite) {
+                if (resp.hwrite && !hresp) {
+                  std::cout << "  PASS: Write response received (OKAY)"
+                            << std::endl;
+                  tests_passed++;
+                } else {
+                  std::cout << "  FAIL: Write response hwrite=" << resp.hwrite
+                            << " hresp=" << hresp << std::endl;
+                }
+                current_test++;
+                phase = PH_DRAIN;
+                phase_start = posedge_cnt;
+                break;
+              }
+
               // HRDATA is in the HDATA field position
               uint32_t hrdata = resp.hdata;
 
-              if (hrdata == t.exp_hrdata) {
+              if (hrdata == t.exp_hrdata && !resp.hwrite && !hresp) {
                 std::cout << "  PASS: Read response 0x" << std::hex << hrdata
                           << std::dec << " matches expected" << std::endl;
                 tests_passed++;
@@ -270,7 +265,7 @@ int main(int argc, char **argv, char **env) {
               phase = PH_DRAIN;
               phase_start = posedge_cnt;
             } else if ((posedge_cnt - phase_start) > TIMEOUT_CYCLES) {
-              std::cout << "  FAIL: Timeout waiting for read response packet"
+              std::cout << "  FAIL: Timeout waiting for response packet"
                         << std::endl;
               m_trace->close();
               delete dut;

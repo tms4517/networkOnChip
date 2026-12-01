@@ -10,9 +10,9 @@
 // HWDATA in ST_SETUP, and then stalls the data phase (HREADYOUT low) until the
 // NoC transaction completes.
 
-// WRITE transactions are posted: a request packet is forwarded into the mesh
-// and the AHB access completes (OKAY) as soon as the router accepts it; no
-// response round-trip is awaited (matching the APB/AXI NI behaviour).
+// WRITE transactions are non-posted: a request packet is forwarded into the
+// mesh and the data phase stalls until the write response packet returns, so
+// OKAY/ERROR reflects the remote write status (same as the APB/AXI NIs).
 
 // READ transactions forward a request packet (HWRITE=0) and stall the data
 // phase until the response packet returns through the router-to-NI port
@@ -297,11 +297,8 @@ module niAhbInitiator
       ST_SETUP:  // data phase started (HWDATA captured); route or error
         state_d = addrHit ? ST_SEND : ST_ERR1;
       ST_SEND:   // hold until the mesh accepts the request packet
-        if (i_niToRouterReady)
-          state_d = hwrite_q ? ST_OKAY : ST_WAIT;
-        else
-          state_d = ST_SEND;
-      ST_WAIT:   // block until the read response packet returns
+        state_d = i_niToRouterReady ? ST_WAIT : ST_SEND;
+      ST_WAIT:   // block until the (read or write) response packet returns
         if (i_routerToNiValid)
           state_d = respErr ? ST_ERR1 : ST_OKAY;
         else

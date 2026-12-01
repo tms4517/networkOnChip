@@ -3,6 +3,8 @@
 // correctly drives APB transactions to its local slave.
 // Also tests read transactions: injects a read request and checks that
 // the response packet carrying PRDATA arrives back at the source router.
+// Writes are non-posted: each write must return a response packet with
+// PWRITE echoed and PSLVERR (PSTRB[0]) clear.
 
 #include <cstdlib>
 #include <iomanip>
@@ -142,7 +144,7 @@ int main(int argc, char **argv, char **env) {
   int current_test = 0;
   int tests_passed = 0;
 
-  enum Phase { PH_IDLE, PH_INJECT, PH_WAIT_ACCEPT, PH_WAIT_APB, PH_WAIT_RESP, PH_DRAIN };
+  enum Phase { PH_IDLE, PH_INJECT, PH_WAIT_ACCEPT, PH_WAIT_RESP, PH_DRAIN };
   Phase phase = PH_IDLE;
   vluint64_t phase_start = 0;
 
@@ -195,15 +197,10 @@ int main(int argc, char **argv, char **env) {
           case PH_WAIT_ACCEPT:
             // Wait for source router to accept the packet
             if (dut->o_srcNiToRouterReady) {
-              // Packet accepted, deassert valid next cycle
+              // Packet accepted, deassert valid next cycle, then wait for the
+              // response packet at the source router (reads and writes).
               dut->i_srcNiToRouterValid = 0;
-              if (t.req.pwrite) {
-                // For writes: wait a few cycles for APB to complete, then check monitor
-                phase = PH_WAIT_APB;
-              } else {
-                // For reads: wait for response packet at source router
-                phase = PH_WAIT_RESP;
-              }
+              phase = PH_WAIT_RESP;
               phase_start = posedge_cnt;
             } else if ((posedge_cnt - phase_start) > TIMEOUT_CYCLES) {
               std::cout << "  FAIL: Timeout waiting for source router to accept packet"
@@ -214,36 +211,31 @@ int main(int argc, char **argv, char **env) {
             }
             break;
 
-          case PH_WAIT_APB:
-            // For writes: wait until APB access phase is observed on monitor
-            // We simply wait enough cycles for the packet to traverse the NoC
-            // and the APB transaction to complete, then check monitor outputs.
-            if ((posedge_cnt - phase_start) > TIMEOUT_CYCLES) {
-              std::cout << "  FAIL: Timeout waiting for APB write to complete"
-                        << std::endl;
-              m_trace->close();
-              delete dut;
-              return EXIT_FAILURE;
-            }
-            // Check if APB access phase completed (psel && penable seen)
-            // We look for the moment PSEL goes low again (transaction done)
-            if ((posedge_cnt - phase_start) > 5 && !dut->o_psel) {
-              // Transaction has completed
-              std::cout << "  PASS: Write transaction completed" << std::endl;
-              tests_passed++;
-              current_test++;
-              phase = PH_IDLE;
-            }
-            break;
-
           case PH_WAIT_RESP:
-            // For reads: wait for response packet at source NI
+            // Wait for the response packet at source NI
             if (dut->o_srcRouterToNiValid) {
               NocPacket resp = unpackPacket(dut->o_srcRouterToNi.data());
+              bool pslverr = resp.pstrb & 0x1;
+
+              if (t.req.pwrite) {
+                if (resp.pwrite && !pslverr) {
+                  std::cout << "  PASS: Write response received (OKAY)"
+                            << std::endl;
+                  tests_passed++;
+                } else {
+                  std::cout << "  FAIL: Write response pwrite=" << resp.pwrite
+                            << " pslverr=" << pslverr << std::endl;
+                }
+                current_test++;
+                phase = PH_DRAIN;
+                phase_start = posedge_cnt;
+                break;
+              }
+
               // PRDATA is in the PWDATA field position
               uint32_t prdata = resp.pwdata;
 
-              if (prdata == t.exp_prdata) {
+              if (prdata == t.exp_prdata && !resp.pwrite && !pslverr) {
                 std::cout << "  PASS: Read response 0x" << std::hex << prdata
                           << std::dec << " matches expected" << std::endl;
                 tests_passed++;
@@ -256,7 +248,7 @@ int main(int argc, char **argv, char **env) {
               phase = PH_DRAIN;
               phase_start = posedge_cnt;
             } else if ((posedge_cnt - phase_start) > TIMEOUT_CYCLES) {
-              std::cout << "  FAIL: Timeout waiting for read response packet"
+              std::cout << "  FAIL: Timeout waiting for response packet"
                         << std::endl;
               m_trace->close();
               delete dut;

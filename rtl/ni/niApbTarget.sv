@@ -7,7 +7,8 @@
 // slave.
 //
 // WRITE transactions: the payload is unpacked into PADDR/PWDATA/PSTRB/PWRITE,
-// the APB transaction completes, and the packet is consumed.
+// the APB transaction completes, and a response packet carrying PSLVERR is
+// sent back so the initiator only completes the write once it has landed.
 //
 // READ transactions: the payload is unpacked, the APB read completes, and a
 // response packet carrying PRDATA (in the PWDATA field position) is sent back
@@ -207,10 +208,7 @@ module niApbTarget
       ST_APB_SETUP:
         state_d = ST_APB_ACCESS;
       ST_APB_ACCESS:
-        if (i_pready)
-          state_d = pwrite_q ? ST_IDLE : ST_RESP;
-        else
-          state_d = ST_APB_ACCESS;
+        state_d = i_pready ? ST_RESP : ST_APB_ACCESS;
       ST_RESP:
         state_d = i_niToRouterReady ? ST_IDLE : ST_RESP;
       default:
@@ -286,7 +284,7 @@ module niApbTarget
   end: gen_no_ni_filter
 
   // Response packet: PRDATA in the PWDATA field position, same encoding.
-  // Response payload: {PADDR, PRDATA, PWRITE=0, PSTRB={3'b0, PSLVERR}}
+  // Response payload: {PADDR, PRDATA, PWRITE echoed, PSTRB={3'b0, PSLVERR}}
   // Response destination = request's source coords (dynamic routing).
   // Response source = this target's own position (MY_ROW, MY_COL).
   // Response srcNiId = echoed from request (initiator's NI_ID).
@@ -296,7 +294,8 @@ module niApbTarget
   logic [COORD_WIDTH-1:0]   respSrcCol;
 
   always_comb
-    respPayload = PAYLOAD_WIDTH'({paddr_q, prdata_q, 1'b0, 3'b000, pslverr_q});
+    respPayload =
+      PAYLOAD_WIDTH'({paddr_q, prdata_q, pwrite_q, 3'b000, pslverr_q});
 
   always_comb
     respSrcRow = COORD_WIDTH'(MY_ROW);

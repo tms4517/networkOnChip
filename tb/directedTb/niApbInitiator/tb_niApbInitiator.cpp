@@ -1,6 +1,9 @@
 // Testbench: niApbInitiator
 // Drives APB write transactions through niApbInitiator and verifies
 // packets arrive at the correct destination router NI output.
+// Writes are non-posted: an echo responder at every other node (in the SV
+// top) returns an OKAY response, and PREADY must not be seen before the
+// request has reached its destination.
 
 #include <cstdlib>
 #include <iomanip>
@@ -115,8 +118,8 @@ int main(int argc, char **argv, char **env) {
 
   ApbPhase apb_phase = APB_IDLE;
   vluint64_t access_start = 0;
-  bool waiting_for_dest = false;
-  vluint64_t dest_wait_start = 0;
+  bool dest_seen = false;
+  bool dest_ok = false;
 
   std::cout << "=== niApbInitiator Testbench ===" << std::endl;
   std::cout << "Running " << NUM_TESTS << " APB write transactions" << std::endl;
@@ -152,48 +155,6 @@ int main(int argc, char **argv, char **env) {
       } else if (current_test >= NUM_TESTS) {
         // All tests done
         break;
-      } else if (waiting_for_dest) {
-        // Check if destination router received the packet
-        ApbTransaction &t = tests[current_test];
-        int dst_idx = routerIndex(t.exp_dst_row, t.exp_dst_col);
-
-        if (dut->o_routerToNiValid & (1U << dst_idx)) {
-          DecodedPayload d = decodePacketAtRouter(dut, t.exp_dst_row, t.exp_dst_col);
-
-          bool pass = (d.paddr == t.addr) &&
-                      (d.pwdata == t.wdata) &&
-                      (d.pwrite == t.write) &&
-                      (d.pstrb == t.strb);
-
-          if (pass) {
-            std::cout << "  PASS: Test " << current_test
-                      << " — packet arrived at (" << t.exp_dst_row << ","
-                      << t.exp_dst_col << ") with correct payload" << std::endl;
-            tests_passed++;
-          } else {
-            std::cout << "  FAIL: Test " << current_test
-                      << " — payload mismatch at (" << t.exp_dst_row << ","
-                      << t.exp_dst_col << ")" << std::endl;
-            std::cout << "    Expected: addr=0x" << std::hex << t.addr
-                      << " wdata=0x" << t.wdata << " pwrite=" << t.write
-                      << " pstrb=0x" << (int)t.strb << std::dec << std::endl;
-            std::cout << "    Got:      addr=0x" << std::hex << d.paddr
-                      << " wdata=0x" << d.pwdata << " pwrite=" << d.pwrite
-                      << " pstrb=0x" << (int)d.pstrb << std::dec << std::endl;
-          }
-
-          waiting_for_dest = false;
-          current_test++;
-          apb_phase = APB_IDLE;
-        } else if ((posedge_cnt - dest_wait_start) > TIMEOUT_CYCLES) {
-          std::cout << "  FAIL: Test " << current_test
-                    << " — timeout waiting for packet at destination ("
-                    << t.exp_dst_row << "," << t.exp_dst_col << ")"
-                    << std::endl;
-          m_trace->close();
-          delete dut;
-          return EXIT_FAILURE;
-        }
       } else {
         // APB state machine
         ApbTransaction &t = tests[current_test];
@@ -208,6 +169,8 @@ int main(int argc, char **argv, char **env) {
             dut->i_pwrite  = t.write ? 1 : 0;
             dut->i_pstrb   = t.strb;
             apb_phase = APB_SETUP;
+            dest_seen = false;
+            dest_ok   = false;
             std::cout << "Test " << current_test << ": APB write addr=0x"
                       << std::hex << t.addr << " wdata=0x" << t.wdata
                       << std::dec << std::endl;
@@ -221,7 +184,27 @@ int main(int argc, char **argv, char **env) {
             break;
 
           case APB_ACCESS:
-            // Wait for PREADY
+            // Watch for the request packet at its destination
+            if (!dest_seen &&
+                (dut->o_routerToNiValid &
+                 (1U << routerIndex(t.exp_dst_row, t.exp_dst_col)))) {
+              DecodedPayload d = decodePacketAtRouter(dut, t.exp_dst_row, t.exp_dst_col);
+              dest_seen = true;
+              dest_ok   = (d.paddr == t.addr) &&
+                          (d.pwdata == t.wdata) &&
+                          (d.pwrite == t.write) &&
+                          (d.pstrb == t.strb);
+              if (!dest_ok) {
+                std::cout << "    Expected: addr=0x" << std::hex << t.addr
+                          << " wdata=0x" << t.wdata << " pwrite=" << t.write
+                          << " pstrb=0x" << (int)t.strb << std::dec << std::endl;
+                std::cout << "    Got:      addr=0x" << std::hex << d.paddr
+                          << " wdata=0x" << d.pwdata << " pwrite=" << d.pwrite
+                          << " pstrb=0x" << (int)d.pstrb << std::dec << std::endl;
+              }
+            }
+
+            // Wait for PREADY (only after the write response returns)
             if (dut->o_pready) {
               if (dut->o_pslverr) {
                 std::cout << "  FAIL: Test " << current_test
@@ -230,12 +213,29 @@ int main(int argc, char **argv, char **env) {
                 delete dut;
                 return EXIT_FAILURE;
               }
-              // Transaction accepted by niApbInitiator, deassert bus
+              if (!dest_seen) {
+                std::cout << "  FAIL: Test " << current_test
+                          << " — PREADY before the packet reached ("
+                          << t.exp_dst_row << "," << t.exp_dst_col
+                          << "): write was posted" << std::endl;
+              } else if (dest_ok) {
+                std::cout << "  PASS: Test " << current_test
+                          << " — packet arrived at (" << t.exp_dst_row << ","
+                          << t.exp_dst_col << ") with correct payload, then "
+                          << "write response completed after "
+                          << (posedge_cnt - access_start) << " cycles"
+                          << std::endl;
+                tests_passed++;
+              } else {
+                std::cout << "  FAIL: Test " << current_test
+                          << " — payload mismatch at (" << t.exp_dst_row << ","
+                          << t.exp_dst_col << ")" << std::endl;
+              }
+              // Transaction complete, deassert bus
               dut->i_psel    = 0;
               dut->i_penable = 0;
-              // Now wait for packet at destination
-              waiting_for_dest = true;
-              dest_wait_start = posedge_cnt;
+              current_test++;
+              apb_phase = APB_IDLE;
             } else if ((posedge_cnt - access_start) > TIMEOUT_CYCLES) {
               std::cout << "  FAIL: Test " << current_test
                         << " — APB PREADY timeout" << std::endl;

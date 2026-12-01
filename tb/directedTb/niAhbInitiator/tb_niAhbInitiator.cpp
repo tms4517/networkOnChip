@@ -1,6 +1,9 @@
 // Testbench: niAhbInitiator
 // Drives AHB-Lite write transactions through niAhbInitiator and verifies
 // packets arrive at the correct destination router NI output.
+// Writes are non-posted: an echo responder at every other node (in the SV
+// top) returns an OKAY response, and HREADYOUT must not complete the data
+// phase before the request has reached its destination.
 
 #include <cstdlib>
 #include <iomanip>
@@ -120,8 +123,8 @@ int main(int argc, char **argv, char **env) {
 
   AhbPhase ahb_phase = AHB_ADDR;
   vluint64_t access_start = 0;
-  bool waiting_for_dest = false;
-  vluint64_t dest_wait_start = 0;
+  bool dest_seen = false;
+  bool dest_ok = false;
 
   std::cout << "=== niAhbInitiator Testbench ===" << std::endl;
   std::cout << "Running " << NUM_TESTS << " AHB write transactions" << std::endl;
@@ -157,48 +160,6 @@ int main(int argc, char **argv, char **env) {
       } else if (current_test >= NUM_TESTS) {
         // All tests done
         break;
-      } else if (waiting_for_dest) {
-        // Check if destination router received the packet
-        AhbTransaction &t = tests[current_test];
-        int dst_idx = routerIndex(t.exp_dst_row, t.exp_dst_col);
-
-        if (dut->o_routerToNiValid & (1U << dst_idx)) {
-          DecodedPayload d = decodePacketAtRouter(dut, t.exp_dst_row, t.exp_dst_col);
-
-          bool pass = (d.haddr == t.addr) &&
-                      (d.hdata == t.wdata) &&
-                      (d.hwrite == t.write) &&
-                      (d.hsize == t.size);
-
-          if (pass) {
-            std::cout << "  PASS: Test " << current_test
-                      << " — packet arrived at (" << t.exp_dst_row << ","
-                      << t.exp_dst_col << ") with correct payload" << std::endl;
-            tests_passed++;
-          } else {
-            std::cout << "  FAIL: Test " << current_test
-                      << " — payload mismatch at (" << t.exp_dst_row << ","
-                      << t.exp_dst_col << ")" << std::endl;
-            std::cout << "    Expected: addr=0x" << std::hex << t.addr
-                      << " wdata=0x" << t.wdata << " hwrite=" << t.write
-                      << " hsize=0x" << (int)t.size << std::dec << std::endl;
-            std::cout << "    Got:      addr=0x" << std::hex << d.haddr
-                      << " wdata=0x" << d.hdata << " hwrite=" << d.hwrite
-                      << " hsize=0x" << (int)d.hsize << std::dec << std::endl;
-          }
-
-          waiting_for_dest = false;
-          current_test++;
-          ahb_phase = AHB_ADDR;
-        } else if ((posedge_cnt - dest_wait_start) > TIMEOUT_CYCLES) {
-          std::cout << "  FAIL: Test " << current_test
-                    << " — timeout waiting for packet at destination ("
-                    << t.exp_dst_row << "," << t.exp_dst_col << ")"
-                    << std::endl;
-          m_trace->close();
-          delete dut;
-          return EXIT_FAILURE;
-        }
       } else {
         // AHB state machine
         AhbTransaction &t = tests[current_test];
@@ -213,6 +174,8 @@ int main(int argc, char **argv, char **env) {
             dut->i_hsize  = t.size;
             dut->i_hwdata = t.wdata;
             ahb_phase = AHB_DATA;
+            dest_seen = false;
+            dest_ok   = false;
             std::cout << "Test " << current_test << ": AHB write addr=0x"
                       << std::hex << t.addr << " wdata=0x" << t.wdata
                       << std::dec << std::endl;
@@ -226,7 +189,27 @@ int main(int argc, char **argv, char **env) {
             break;
 
           case AHB_ACCESS:
-            // Wait for HREADYOUT (data phase complete)
+            // Watch for the request packet at its destination
+            if (!dest_seen &&
+                (dut->o_routerToNiValid &
+                 (1U << routerIndex(t.exp_dst_row, t.exp_dst_col)))) {
+              DecodedPayload d = decodePacketAtRouter(dut, t.exp_dst_row, t.exp_dst_col);
+              dest_seen = true;
+              dest_ok   = (d.haddr == t.addr) &&
+                          (d.hdata == t.wdata) &&
+                          (d.hwrite == t.write) &&
+                          (d.hsize == t.size);
+              if (!dest_ok) {
+                std::cout << "    Expected: addr=0x" << std::hex << t.addr
+                          << " wdata=0x" << t.wdata << " hwrite=" << t.write
+                          << " hsize=0x" << (int)t.size << std::dec << std::endl;
+                std::cout << "    Got:      addr=0x" << std::hex << d.haddr
+                          << " wdata=0x" << d.hdata << " hwrite=" << d.hwrite
+                          << " hsize=0x" << (int)d.hsize << std::dec << std::endl;
+              }
+            }
+
+            // Wait for HREADYOUT (only after the write response returns)
             if (dut->o_hreadyout) {
               if (dut->o_hresp) {
                 std::cout << "  FAIL: Test " << current_test
@@ -235,12 +218,29 @@ int main(int argc, char **argv, char **env) {
                 delete dut;
                 return EXIT_FAILURE;
               }
-              // Transaction accepted by niAhbInitiator, deassert bus
+              if (!dest_seen) {
+                std::cout << "  FAIL: Test " << current_test
+                          << " — HREADYOUT before the packet reached ("
+                          << t.exp_dst_row << "," << t.exp_dst_col
+                          << "): write was posted" << std::endl;
+              } else if (dest_ok) {
+                std::cout << "  PASS: Test " << current_test
+                          << " — packet arrived at (" << t.exp_dst_row << ","
+                          << t.exp_dst_col << ") with correct payload, then "
+                          << "write response completed after "
+                          << (posedge_cnt - access_start) << " cycles"
+                          << std::endl;
+                tests_passed++;
+              } else {
+                std::cout << "  FAIL: Test " << current_test
+                          << " — payload mismatch at (" << t.exp_dst_row << ","
+                          << t.exp_dst_col << ")" << std::endl;
+              }
+              // Transaction complete, deassert bus
               dut->i_hsel   = 0;
               dut->i_htrans = HTRANS_IDLE;
-              // Now wait for packet at destination
-              waiting_for_dest = true;
-              dest_wait_start = posedge_cnt;
+              current_test++;
+              ahb_phase = AHB_ADDR;
             } else if ((posedge_cnt - access_start) > TIMEOUT_CYCLES) {
               std::cout << "  FAIL: Test " << current_test
                         << " — AHB HREADYOUT timeout" << std::endl;
