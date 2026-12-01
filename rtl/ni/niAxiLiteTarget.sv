@@ -74,8 +74,7 @@ module niAxiLiteTarget
 
   typedef enum logic [2:0]
   { ST_IDLE   // Waiting for an incoming request packet
-  , ST_AW     // Driving the AXI write address channel
-  , ST_W      // Driving the AXI write data channel
+  , ST_WRITE  // Driving the AXI write address and write data channels
   , ST_B      // Awaiting the AXI write response
   , ST_AR     // Driving the AXI read address channel
   , ST_R      // Awaiting the AXI read data
@@ -217,6 +216,42 @@ module niAxiLiteTarget
       reqSrcCol_q <= reqSrcCol_q;
   // }}} Flop incoming request fields
 
+  // {{{ Write address/data handshakes
+  // AXI forbids a manager from waiting for AWREADY before asserting WVALID (a
+  // subordinate may wait for both valids before asserting AWREADY), so AW and W
+  // are presented together in ST_WRITE. Each valid drops once its own
+  // handshake completes and the write moves on when both have completed.
+
+  logic awDone_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      awDone_q <= '0;
+    else if (state_q != ST_WRITE)
+      awDone_q <= '0;
+    else if (o_awvalid && i_awready)
+      awDone_q <= '1;
+    else
+      awDone_q <= awDone_q;
+
+  logic wDone_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      wDone_q <= '0;
+    else if (state_q != ST_WRITE)
+      wDone_q <= '0;
+    else if (o_wvalid && i_wready)
+      wDone_q <= '1;
+    else
+      wDone_q <= wDone_q;
+
+  logic writeHandshakesDone;
+
+  always_comb
+    writeHandshakesDone = (awDone_q || i_awready) && (wDone_q || i_wready);
+  // }}} Write address/data handshakes
+
   // {{{ FSM
   // The FSM sequences one incoming NoC request through the full AXI4-Lite
   // transaction and back into a response packet, handling exactly one request
@@ -228,12 +263,10 @@ module niAxiLiteTarget
   // one has driven its AXI transaction and pushed its response packet back into
   // the mesh; the latched request fields therefore stay stable throughout.
 
-  // Write path: ST_AW -> ST_W -> ST_B drives the AXI write address, write data
-  // and write-response channels in turn, capturing BRESP.  Read path:
-  // ST_AR -> ST_R drives the read address channel and captures RDATA/RRESP.
-  // AW/W (and AR) are driven as separate sequential states, so this target
-  // never presents AW and W simultaneously -- it advances one channel at a time
-  // on that channel's own ready/valid handshake.
+  // Write path: ST_WRITE -> ST_B drives the AXI write address and write data
+  // channels together, then the write-response channel, capturing BRESP.  Read
+  // path: ST_AR -> ST_R drives the read address channel and captures
+  // RDATA/RRESP.
 
   // Both paths converge on ST_RESP, which drives o_niToRouterValid and blocks
   // until i_niToRouterReady accepts the response packet before returning to
@@ -254,13 +287,11 @@ module niAxiLiteTarget
     case (state_q)
       ST_IDLE:     // wait for a request; branch on write_d to write/read arm
         if (reqAccept)
-          state_d = write_d ? ST_AW : ST_AR;
+          state_d = write_d ? ST_WRITE : ST_AR;
         else
           state_d = ST_IDLE;
-      ST_AW:       // drive write address, hold until i_awready
-        state_d = i_awready ? ST_W : ST_AW;
-      ST_W:        // drive write data, hold until i_wready
-        state_d = i_wready ? ST_B : ST_W;
+      ST_WRITE:    // drive AW and W, hold until both handshakes complete
+        state_d = writeHandshakesDone ? ST_B : ST_WRITE;
       ST_B:        // await write response, hold until i_bvalid (capture BRESP)
         state_d = i_bvalid ? ST_RESP : ST_B;
       ST_AR:       // drive read address, hold until i_arready
@@ -301,13 +332,13 @@ module niAxiLiteTarget
 
   // {{{ AXI manager outputs
   always_comb
-    o_awvalid = (state_q == ST_AW);
+    o_awvalid = (state_q == ST_WRITE) && !awDone_q;
 
   always_comb
     o_awaddr = addr_q;
 
   always_comb
-    o_wvalid = (state_q == ST_W);
+    o_wvalid = (state_q == ST_WRITE) && !wDone_q;
 
   always_comb
     o_wdata = wdata_q;

@@ -306,7 +306,7 @@ module tb_nocAxiIntegration1_top
       if (axiA_awvalid)
         awaddrA_q <= axiA_awaddr;
       if (axiA_wvalid)
-        slaveA_reg[awaddrA_q[3:2]] <= axiA_wdata;
+        slaveA_reg[axiA_awvalid ? axiA_awaddr[3:2] : awaddrA_q[3:2]] <= axiA_wdata;
       if (axiA_wvalid)
         bpendingA_q <= 1'b1;
       else if (axiA_bvalid && axiA_bready)
@@ -417,7 +417,7 @@ module tb_nocAxiIntegration1_top
       if (axiB_awvalid)
         awaddrB_q <= axiB_awaddr;
       if (axiB_wvalid)
-        slaveB_reg[awaddrB_q[3:2]] <= axiB_wdata;
+        slaveB_reg[axiB_awvalid ? axiB_awaddr[3:2] : awaddrB_q[3:2]] <= axiB_wdata;
       if (axiB_wvalid)
         bpendingB_q <= 1'b1;
       else if (axiB_bvalid && axiB_bready)

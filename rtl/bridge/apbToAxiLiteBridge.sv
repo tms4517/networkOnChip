@@ -45,8 +45,7 @@ module apbToAxiLiteBridge
 
   typedef enum logic [2:0]
   { ST_IDLE   // Wait for the APB access phase
-  , ST_AW     // AXI write address
-  , ST_W      // AXI write data
+  , ST_WRITE  // AXI write address and write data
   , ST_B      // AXI write response
   , ST_AR     // AXI read address
   , ST_R      // AXI read data
@@ -119,6 +118,41 @@ module apbToAxiLiteBridge
       resp_q <= resp_q;
   // }}} Latched fields
 
+  // {{{ Write address/data handshakes
+  // AXI forbids a manager from waiting for AWREADY before asserting WVALID, so
+  // AW and W are presented together; each valid drops once its own handshake
+  // completes.
+
+  logic awDone_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      awDone_q <= '0;
+    else if (state_q != ST_WRITE)
+      awDone_q <= '0;
+    else if (o_awvalid && i_awready)
+      awDone_q <= '1;
+    else
+      awDone_q <= awDone_q;
+
+  logic wDone_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
+      wDone_q <= '0;
+    else if (state_q != ST_WRITE)
+      wDone_q <= '0;
+    else if (o_wvalid && i_wready)
+      wDone_q <= '1;
+    else
+      wDone_q <= wDone_q;
+
+  logic writeHandshakesDone;
+
+  always_comb
+    writeHandshakesDone = (awDone_q || i_awready) && (wDone_q || i_wready);
+  // }}} Write address/data handshakes
+
   // {{{ FSM
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
@@ -130,13 +164,11 @@ module apbToAxiLiteBridge
     case (state_q)
       ST_IDLE:
         if (accept)
-          state_d = i_pwrite ? ST_AW : ST_AR;
+          state_d = i_pwrite ? ST_WRITE : ST_AR;
         else
           state_d = ST_IDLE;
-      ST_AW:
-        state_d = i_awready ? ST_W : ST_AW;
-      ST_W:
-        state_d = i_wready ? ST_B : ST_W;
+      ST_WRITE:
+        state_d = writeHandshakesDone ? ST_B : ST_WRITE;
       ST_B:
         state_d = i_bvalid ? ST_DONE : ST_B;
       ST_AR:
@@ -152,13 +184,13 @@ module apbToAxiLiteBridge
 
   // {{{ AXI manager outputs
   always_comb
-    o_awvalid = (state_q == ST_AW);
+    o_awvalid = (state_q == ST_WRITE) && !awDone_q;
 
   always_comb
     o_awaddr = paddr_q;
 
   always_comb
-    o_wvalid = (state_q == ST_W);
+    o_wvalid = (state_q == ST_WRITE) && !wDone_q;
 
   always_comb
     o_wdata = pwdata_q;

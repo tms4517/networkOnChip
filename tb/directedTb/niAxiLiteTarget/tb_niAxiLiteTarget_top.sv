@@ -136,21 +136,21 @@ module tb_niAxiLiteTarget_top
   // }}} niAxiLiteTarget
 
   // {{{ Simple AXI4-Lite subordinate model
-  // Always ready to accept AW/W/AR. Writes store into a 4-entry register file
-  // (addr bits [3:2] select). Reads return the stored value. Responses OKAY.
+  // Like the common Xilinx AXI4-Lite template, AWREADY and WREADY are only
+  // asserted once both AWVALID and WVALID are high, so a manager that waits
+  // for AWREADY before asserting WVALID deadlocks here. Writes store into a
+  // 4-entry register file (addr bits [3:2] select). Reads return the stored
+  // value. Responses OKAY.
   logic [31:0] slave_reg [0:3];
-/* verilator lint_off UNUSEDSIGNAL */
-  logic [31:0] awaddr_q;
-/* verilator lint_on UNUSEDSIGNAL */
   logic        bpending_q;
   logic [31:0] rdata_q;
   logic        rpending_q;
 
   always_comb
-    axi_awready = 1'b1;
+    axi_awready = axi_awvalid && axi_wvalid && !bpending_q;
 
   always_comb
-    axi_wready = 1'b1;
+    axi_wready = axi_awvalid && axi_wvalid && !bpending_q;
 
   always_comb
     axi_arready = 1'b1;
@@ -176,16 +176,12 @@ module tb_niAxiLiteTarget_top
       slave_reg[1] <= 32'hBBBB_1111;
       slave_reg[2] <= 32'hCCCC_2222;
       slave_reg[3] <= 32'hDDDD_3333;
-      awaddr_q     <= '0;
       bpending_q   <= 1'b0;
       rdata_q      <= '0;
       rpending_q   <= 1'b0;
     end else begin
-      if (axi_awvalid && axi_awready)
-        awaddr_q <= axi_awaddr;
-
       if (axi_wvalid && axi_wready)
-        slave_reg[awaddr_q[3:2]] <= axi_wdata;
+        slave_reg[axi_awaddr[3:2]] <= axi_wdata;
 
       if (axi_wvalid && axi_wready)
         bpending_q <= 1'b1;
