@@ -164,8 +164,26 @@ module niAxiLiteInitiator
   /* svlint on loop_statement_in_always_comb */
   /* svlint on sequential_block_in_always_comb */
 
-  // The decode is first-match, so an overlap would silently mis-route.
+  // Reject entries that would silently mis-route or stall a router port: empty
+  // ranges, destinations outside the mesh or NI port (dst fields are truncated
+  // to COORD_WIDTH/NI_ID_WIDTH), and overlaps (the decode is first-match).
   for (genvar i = 0; i < NUM_ADDR_MAP_ENTRIES; i++) begin: genAddrMapCheck
+    if (ADDR_MAP[i].baseAddr > ADDR_MAP[i].endAddr)
+    begin: genEmptyRange
+      $error("niAxiLiteInitiator: ADDR_MAP entry %0d: baseAddr > endAddr", i);
+    end: genEmptyRange
+
+    if ((32'(ADDR_MAP[i].dstRow) >= GRID_WIDTH)
+        || (32'(ADDR_MAP[i].dstCol) >= GRID_WIDTH))
+    begin: genOffMesh
+      $error("niAxiLiteInitiator: ADDR_MAP entry %0d: dst off the mesh", i);
+    end: genOffMesh
+
+    if (32'(ADDR_MAP[i].dstNiId) >= MAX_NI_PER_ROUTER)
+    begin: genBadNiId
+      $error("niAxiLiteInitiator: ADDR_MAP entry %0d: bad dstNiId", i);
+    end: genBadNiId
+
     for (genvar j = i + 1; j < NUM_ADDR_MAP_ENTRIES; j++) begin: genPair
       if ((ADDR_MAP[i].baseAddr <= ADDR_MAP[j].endAddr)
           && (ADDR_MAP[j].baseAddr <= ADDR_MAP[i].endAddr))
