@@ -253,8 +253,9 @@ module niApbTarget
   always_comb
     o_pwrite  = pwrite_q;
 
+  // APB4: PSTRB must be driven low during read transfers.
   always_comb
-    o_pstrb   = pstrb_q;
+    o_pstrb   = pwrite_q ? pstrb_q : '0;
   // }}} APB master outputs
 
   // {{{ NoC handshake

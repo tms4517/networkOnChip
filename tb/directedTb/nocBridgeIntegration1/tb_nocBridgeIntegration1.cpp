@@ -174,12 +174,16 @@ int main(int argc, char **argv, char **env) {
   check(apbRead(0x00000008u, &rd) && rd == 0xDDDD2222u,   "IO   APB  read  reg2");
   check(axiRead(0x00000008u, &rd) && rd == 0xDDDD2222u,   "CPU  AXI  read  reg2 (IO-written)");
 
+  // Reads from all three initiators (incl. an APB master driving PSTRB=0xF on
+  // reads) must reach the peripheral with PSTRB low.
+  check(!dut->o_pstrbOnRead, "APB4: PSTRB low on every read at the peripheral");
+
   m_trace->close();
 
   std::cout << "\n=== Results: " << passed << "/" << (passed + failed)
             << " passed ===" << std::endl;
 
-  bool ok = (failed == 0) && (passed == 12);
+  bool ok = (failed == 0) && (passed == 13);
   std::cout << (ok ? "TEST PASSED" : "TEST FAILED") << std::endl;
 
   delete dut;

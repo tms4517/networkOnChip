@@ -160,8 +160,9 @@ module ahbToApbBridge
   always_comb
     o_pwdata = (state_q == ST_SETUP) ? i_hwdata : hwdata_q;
 
+  // APB4: PSTRB must be driven low during read transfers.
   always_comb
-    o_pstrb = pstrb_d;
+    o_pstrb = hwrite_q ? pstrb_d : '0;
   // }}} APB manager outputs
 
   // {{{ AHB subordinate outputs

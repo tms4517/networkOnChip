@@ -79,6 +79,9 @@ module tb_nocBridgeIntegration1_top
 , output var logic        o_apb_pready
 , output var logic        o_apb_pslverr
 , output var logic [31:0] o_apb_prdata
+
+  // Sticky: an APB read reached the peripheral with a non-zero PSTRB
+, output var logic        o_pstrbOnRead
 );
 
   // {{{ Address map (both initiators reach the peripheral)
@@ -207,6 +210,7 @@ module tb_nocBridgeIntegration1_top
   logic [31:0] per_paddr;
 /* verilator lint_on UNUSEDSIGNAL */
   logic [31:0] per_pwdata; logic per_pwrite;
+  logic [3:0]  per_pstrb;
   logic        per_psel, per_penable;
   logic        per_pready, per_pslverr; logic [31:0] per_prdata;
 
@@ -224,9 +228,7 @@ module tb_nocBridgeIntegration1_top
   , .o_niToRouter (per_niToRouter), .o_niToRouterValid (per_niToRouterValid)
   , .i_niToRouterReady (per_niToRouterReady)
   , .o_paddr (per_paddr), .o_pwdata (per_pwdata), .o_pwrite (per_pwrite)
-/* verilator lint_off PINCONNECTEMPTY */
-  , .o_pstrb ()
-/* verilator lint_on PINCONNECTEMPTY */
+  , .o_pstrb (per_pstrb)
   , .o_psel (per_psel), .o_penable (per_penable)
   , .i_pready (per_pready), .i_pslverr (per_pslverr), .i_prdata (per_prdata)
   );
@@ -249,6 +251,15 @@ module tb_nocBridgeIntegration1_top
     end else if (per_psel && per_penable && per_pwrite) begin
       slave_reg[per_paddr[3:2]] <= per_pwdata;
     end
+
+  // APB4 requires PSTRB to be all zeros during read transfers.
+  always_ff @(posedge i_clk or negedge i_arst_n)
+    if (!i_arst_n)
+      o_pstrbOnRead <= 1'b0;
+    else if (per_psel && !per_pwrite && (per_pstrb != '0))
+      o_pstrbOnRead <= 1'b1;
+    else
+      o_pstrbOnRead <= o_pstrbOnRead;
   // }}} Peripheral
 
   // {{{ Node <-> fabric wiring (opcode tag on request, strip on response)
