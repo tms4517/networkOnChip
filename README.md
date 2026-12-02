@@ -179,6 +179,10 @@ synthesis/
 
 See: [RTL wiki](https://github.com/tms4517/networkOnChip/wiki/RTL)
 
+## Constraints
+
+TODO
+
 ## Verification
 
 The design is verified bottom-up with self-checking Verilator testbenches. Each
@@ -220,6 +224,10 @@ See: [Auto-Configuration wiki](https://github.com/tms4517/networkOnChip/wiki/Aut
 
 This section also details an example ASIC interconnected using the NOC. See:
 [example_networkOnChip_1](https://github.com/tms4517/example_networkOnChip_1)
+
+## Integration
+
+TODO
 
 ## Contribution
 
