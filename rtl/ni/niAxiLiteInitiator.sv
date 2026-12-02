@@ -163,6 +163,17 @@ module niAxiLiteInitiator
   /* svlint on explicit_if_else */
   /* svlint on loop_statement_in_always_comb */
   /* svlint on sequential_block_in_always_comb */
+
+  // The decode is first-match, so an overlap would silently mis-route.
+  for (genvar i = 0; i < NUM_ADDR_MAP_ENTRIES; i++) begin: genAddrMapCheck
+    for (genvar j = i + 1; j < NUM_ADDR_MAP_ENTRIES; j++) begin: genPair
+      if ((ADDR_MAP[i].baseAddr <= ADDR_MAP[j].endAddr)
+          && (ADDR_MAP[j].baseAddr <= ADDR_MAP[i].endAddr))
+      begin: genOverlap
+        $error("niAxiLiteInitiator: ADDR_MAP entries %0d, %0d overlap", i, j);
+      end: genOverlap
+    end: genPair
+  end: genAddrMapCheck
   // }}} Address decode
 
   // {{{ Accept the request in IDLE and latch its fields
