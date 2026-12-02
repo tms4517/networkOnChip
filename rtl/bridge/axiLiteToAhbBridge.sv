@@ -5,6 +5,11 @@
 // manager) and an AHB-Lite MANAGER interface (driving a local AHB peripheral).
 // AW and W are accepted sequentially; each AXI access is translated into one
 // AHB single-beat transfer.  HRESP maps to BRESP/RRESP.
+//
+// A write's WSTRB selects the AHB transfer: one byte, an aligned halfword or
+// the full word sets HSIZE and HADDR[1:0].  Any other strobe (including none)
+// cannot be expressed as a single AHB transfer, so it is not issued and the
+// write returns SLVERR.  Reads are always word transfers.
 
 `default_nettype none
 
@@ -17,6 +22,7 @@ module axiLiteToAhbBridge
 , input  var logic        i_awvalid
 , output var logic        o_awready
 , input  var logic [31:0] i_wdata
+, input  var logic [3:0]  i_wstrb
 , input  var logic        i_wvalid
 , output var logic        o_wready
 , output var logic [1:0]  o_bresp
@@ -54,6 +60,7 @@ module axiLiteToAhbBridge
 
   logic [31:0] addr_q;
   logic [31:0] wdata_q;
+  logic [3:0]  wstrb_q;
   logic        write_q;
   logic [31:0] rdata_q;
   logic        hresp_q;
@@ -97,20 +104,65 @@ module axiLiteToAhbBridge
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
+      wstrb_q <= '0;
+    else if (state_q == ST_WDATA && i_wvalid)
+      wstrb_q <= i_wstrb;
+    else
+      wstrb_q <= wstrb_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
       rdata_q <= '0;
     else if (state_q == ST_DATA && i_hready)
       rdata_q <= i_hrdata;
     else
       rdata_q <= rdata_q;
+  // }}} Latched fields
+
+  // {{{ WSTRB -> AHB transfer size and byte address
+  logic       strobeSupported;
+  logic [2:0] strobeHsize;
+  logic [1:0] strobeAddrLsb;
+
+  always_comb
+    case (wstrb_q)
+      4'b0001, 4'b0010, 4'b0100, 4'b1000, 4'b0011, 4'b1100, 4'b1111:
+        strobeSupported = 1'b1;
+      default:
+        strobeSupported = 1'b0;
+    endcase
+
+  always_comb
+    case (wstrb_q)
+      4'b0011, 4'b1100: strobeHsize = 3'd1; // halfword
+      4'b1111:          strobeHsize = 3'd2; // word
+      default:          strobeHsize = 3'd0; // byte
+    endcase
+
+  always_comb
+    case (wstrb_q)
+      4'b0010:          strobeAddrLsb = 2'd1;
+      4'b0100, 4'b1100: strobeAddrLsb = 2'd2;
+      4'b1000:          strobeAddrLsb = 2'd3;
+      default:          strobeAddrLsb = 2'd0;
+    endcase
+
+  // An unsupported write strobe skips the AHB transfer and returns SLVERR.
+  logic skipAhb;
+
+  always_comb
+    skipAhb = (state_q == ST_ADDR) && write_q && !strobeSupported;
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
       hresp_q <= 1'b0;
+    else if (skipAhb)
+      hresp_q <= 1'b1;
     else if (state_q == ST_DATA && i_hready)
       hresp_q <= i_hresp;
     else
       hresp_q <= hresp_q;
-  // }}} Latched fields
+  // }}} WSTRB -> AHB transfer size and byte address
 
   // {{{ FSM
   always_ff @(posedge i_clk, negedge i_arst_n)
@@ -131,7 +183,10 @@ module axiLiteToAhbBridge
       ST_WDATA:
         state_d = i_wvalid ? ST_ADDR : ST_WDATA;
       ST_ADDR:
-        state_d = i_hready ? ST_DATA : ST_ADDR;
+        if (skipAhb)
+          state_d = ST_RESP;
+        else
+          state_d = i_hready ? ST_DATA : ST_ADDR;
       ST_DATA:
         state_d = i_hready ? ST_RESP : ST_DATA;
       ST_RESP:
@@ -172,20 +227,20 @@ module axiLiteToAhbBridge
 
   // {{{ AHB manager outputs
   always_comb
-    o_hsel = (state_q == ST_ADDR) || (state_q == ST_DATA);
+    o_hsel = ((state_q == ST_ADDR) && !skipAhb) || (state_q == ST_DATA);
 
   always_comb
-    o_htrans = (state_q == ST_ADDR) ? pa_noc::AHB_TRANS_NONSEQ
-                                    : pa_noc::AHB_TRANS_IDLE;
+    o_htrans = ((state_q == ST_ADDR) && !skipAhb) ? pa_noc::AHB_TRANS_NONSEQ
+                                                  : pa_noc::AHB_TRANS_IDLE;
 
   always_comb
-    o_haddr = addr_q;
+    o_haddr = write_q ? {addr_q[31:2], strobeAddrLsb} : addr_q;
 
   always_comb
     o_hwrite = write_q;
 
   always_comb
-    o_hsize = 3'd2;   // word
+    o_hsize = write_q ? strobeHsize : 3'd2;
 
   always_comb
     o_hwdata = wdata_q;
