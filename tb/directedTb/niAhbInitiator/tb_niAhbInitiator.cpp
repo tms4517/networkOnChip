@@ -4,6 +4,9 @@
 // Writes are non-posted: an echo responder at every other node (in the SV
 // top) returns an OKAY response, and HREADYOUT must not complete the data
 // phase before the request has reached its destination.
+// The second half of the tests is pipelined: each address phase is driven in
+// the cycle the previous data phase completes (HREADYOUT high), with no IDLE
+// cycle in between.
 
 #include <cstdlib>
 #include <iomanip>
@@ -50,6 +53,8 @@ struct AhbTransaction {
   // Expected destination
   int      exp_dst_row;
   int      exp_dst_col;
+  // Address phase overlaps the completion cycle of the previous transfer
+  bool     back_to_back;
 };
 
 static inline int routerIndex(int row, int col) {
@@ -111,11 +116,15 @@ int main(int argc, char **argv, char **env) {
 
   // Test transactions
   AhbTransaction tests[] = {
-    // addr,        wdata,       size, write, dst_row, dst_col
-    {0x00001000,  0xDEADBEEF,  2,    true,  0, 1},   // Entry 0 -> (0,1)
-    {0x10000004,  0xCAFEBABE,  2,    true,  1, 0},   // Entry 1 -> (1,0)
-    {0x20000008,  0x12345678,  2,    true,  1, 1},   // Entry 2 -> (1,1)
-    {0x3000000C,  0xA5A5A5A5,  2,    true,  3, 3},   // Entry 3 -> (3,3)
+    // addr,        wdata,       size, write, dst_row, dst_col, back_to_back
+    {0x00001000,  0xDEADBEEF,  2,    true,  0, 1, false},  // Entry 0 -> (0,1)
+    {0x10000004,  0xCAFEBABE,  2,    true,  1, 0, false},  // Entry 1 -> (1,0)
+    {0x20000008,  0x12345678,  2,    true,  1, 1, false},  // Entry 2 -> (1,1)
+    {0x3000000C,  0xA5A5A5A5,  2,    true,  3, 3, false},  // Entry 3 -> (3,3)
+    {0x00002000,  0x11111111,  2,    true,  0, 1, true},   // pipelined
+    {0x10002004,  0x22222222,  2,    true,  1, 0, true},   // pipelined
+    {0x20002008,  0x33333333,  2,    true,  1, 1, true},   // pipelined
+    {0x3000200C,  0x44444444,  2,    true,  3, 3, true},   // pipelined
   };
   const int NUM_TESTS = sizeof(tests) / sizeof(tests[0]);
   int current_test = 0;
@@ -125,6 +134,23 @@ int main(int argc, char **argv, char **env) {
   vluint64_t access_start = 0;
   bool dest_seen = false;
   bool dest_ok = false;
+
+  // Drive the AHB address phase of tests[idx]
+  auto driveAddressPhase = [&](int idx) {
+    AhbTransaction &n = tests[idx];
+    dut->i_hsel   = 1;
+    dut->i_htrans = HTRANS_NONSEQ;
+    dut->i_haddr  = n.addr;
+    dut->i_hwrite = n.write ? 1 : 0;
+    dut->i_hsize  = n.size;
+    dut->i_hwdata = n.wdata;
+    ahb_phase = AHB_DATA;
+    dest_seen = false;
+    dest_ok   = false;
+    std::cout << "Test " << idx << ": AHB write addr=0x"
+              << std::hex << n.addr << " wdata=0x" << n.wdata << std::dec
+              << (n.back_to_back ? " (back-to-back)" : "") << std::endl;
+  };
 
   std::cout << "=== niAhbInitiator Testbench ===" << std::endl;
   std::cout << "Running " << NUM_TESTS << " AHB write transactions" << std::endl;
@@ -166,19 +192,7 @@ int main(int argc, char **argv, char **env) {
 
         switch (ahb_phase) {
           case AHB_ADDR:
-            // Drive the AHB address phase
-            dut->i_hsel   = 1;
-            dut->i_htrans = HTRANS_NONSEQ;
-            dut->i_haddr  = t.addr;
-            dut->i_hwrite = t.write ? 1 : 0;
-            dut->i_hsize  = t.size;
-            dut->i_hwdata = t.wdata;
-            ahb_phase = AHB_DATA;
-            dest_seen = false;
-            dest_ok   = false;
-            std::cout << "Test " << current_test << ": AHB write addr=0x"
-                      << std::hex << t.addr << " wdata=0x" << t.wdata
-                      << std::dec << std::endl;
+            driveAddressPhase(current_test);
             break;
 
           case AHB_DATA:
@@ -222,7 +236,8 @@ int main(int argc, char **argv, char **env) {
                 std::cout << "  FAIL: Test " << current_test
                           << " — HREADYOUT before the packet reached ("
                           << t.exp_dst_row << "," << t.exp_dst_col
-                          << "): write was posted" << std::endl;
+                          << "): transfer completed without reaching the NoC"
+                          << std::endl;
               } else if (dest_ok) {
                 std::cout << "  PASS: Test " << current_test
                           << " — packet arrived at (" << t.exp_dst_row << ","
@@ -236,11 +251,16 @@ int main(int argc, char **argv, char **env) {
                           << " — payload mismatch at (" << t.exp_dst_row << ","
                           << t.exp_dst_col << ")" << std::endl;
               }
-              // Transaction complete, deassert bus
-              dut->i_hsel   = 0;
-              dut->i_htrans = HTRANS_IDLE;
+              // Transaction complete: start the next one in this same cycle
+              // if it is pipelined, otherwise return the bus to IDLE.
               current_test++;
-              ahb_phase = AHB_ADDR;
+              if (current_test < NUM_TESTS && tests[current_test].back_to_back) {
+                driveAddressPhase(current_test);
+              } else {
+                dut->i_hsel   = 0;
+                dut->i_htrans = HTRANS_IDLE;
+                ahb_phase = AHB_ADDR;
+              }
             } else if ((posedge_cnt - access_start) > TIMEOUT_CYCLES) {
               std::cout << "  FAIL: Test " << current_test
                         << " — AHB HREADYOUT timeout" << std::endl;

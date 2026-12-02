@@ -6,9 +6,11 @@
 
 // AHB-Lite is pipelined: the control information (HADDR/HTRANS/HWRITE/HSIZE) is
 // sampled during the address phase, and HWDATA is presented one cycle later in
-// the data phase.  This NI samples the address phase in ST_IDLE, captures
-// HWDATA in ST_SETUP, and then stalls the data phase (HREADYOUT low) until the
-// NoC transaction completes.
+// the data phase.  This NI samples the address phase whenever HREADYOUT is high
+// (ST_IDLE, or the last cycle of the previous data phase in ST_OKAY/ST_ERR2,
+// so back-to-back transfers are not lost), captures HWDATA in ST_SETUP, and
+// then stalls the data phase (HREADYOUT low) until the NoC transaction
+// completes.
 
 // WRITE transactions are non-posted: a request packet is forwarded into the
 // mesh and the data phase stalls until the write response packet returns, so
@@ -92,10 +94,19 @@ module niAhbInitiator
 
   // An active transfer is requested when selected, the previous transfer has
   // completed (HREADY high) and HTRANS indicates NONSEQ/SEQ (HTRANS[1] set).
+  // The manager's next address phase overlaps the cycle in which this NI
+  // completes the current data phase, so it is also sampled in ST_OKAY/ST_ERR2.
+  logic addrPhaseSlot;
+
+  always_comb
+    addrPhaseSlot = (state_q == ST_IDLE)
+                  || (state_q == ST_OKAY)
+                  || (state_q == ST_ERR2);
+
   logic acceptAddr;
 
   always_comb
-    acceptAddr = (state_q == ST_IDLE) && i_hsel && i_hready && i_htrans[1];
+    acceptAddr = addrPhaseSlot && i_hsel && i_hready && i_htrans[1];
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
@@ -314,12 +325,12 @@ module niAhbInitiator
           state_d = respErr ? ST_ERR1 : ST_OKAY;
         else
           state_d = ST_WAIT;
-      ST_OKAY:   // single-cycle OKAY completion of the data phase
-        state_d = ST_IDLE;
+      ST_OKAY:   // single-cycle OKAY completion; may overlap the next address
+        state_d = acceptAddr ? ST_SETUP : ST_IDLE;
       ST_ERR1:   // first cycle of the two-cycle AHB ERROR response
         state_d = ST_ERR2;
-      ST_ERR2:   // second cycle of the two-cycle AHB ERROR response
-        state_d = ST_IDLE;
+      ST_ERR2:   // second cycle of the ERROR response; may overlap next address
+        state_d = acceptAddr ? ST_SETUP : ST_IDLE;
       default:
         state_d = ST_IDLE;
     endcase
@@ -340,9 +351,7 @@ module niAhbInitiator
   // completing the current data phase (ST_OKAY / ST_ERR2); it is low to insert
   // wait states while the NoC transaction is in flight.
   always_comb
-    o_hreadyout = (state_q == ST_IDLE)
-                || (state_q == ST_OKAY)
-                || (state_q == ST_ERR2);
+    o_hreadyout = addrPhaseSlot;
 
   // HRESP asserts across both cycles of the AHB ERROR response.
   always_comb
