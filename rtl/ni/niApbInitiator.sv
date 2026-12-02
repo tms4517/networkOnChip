@@ -6,8 +6,9 @@
 // determine the destination router, assembles the NoC packet, and drives the
 // router's ingress handshake.
 //
-// WRITE transactions: the packet is forwarded into the mesh and the APB bus is
-// stalled until the router accepts it.
+// WRITE transactions are non-posted: the packet is forwarded into the mesh and
+// the APB bus is stalled until the write response packet returns, so PREADY
+// means the remote write has completed and PSLVERR carries its status.
 //
 // READ transactions: a request packet (with PWRITE=0) is forwarded into the
 // mesh.  The APB bus is then stalled until a response packet arrives back
@@ -171,26 +172,26 @@ module niApbInitiator
   // }}} Pack APB Payload
 
   // {{{ Handshake / flow control
-  // WRITE: packet is forwarded; APB stalls until the router accepts.
-  // READ:  request packet is forwarded; APB stalls until the response
-  //        packet arrives back through the router-to-NI port.
+  // The request packet is forwarded and APB stalls until the response packet
+  // (write completion or read data) arrives back through the router-to-NI
+  // port.
   // FSM states:
-  //   ST_IDLE      — ready for a new APB transaction
-  //   ST_READ_RESP — read request accepted by router, waiting for response
+  //   ST_IDLE — ready for a new APB transaction
+  //   ST_RESP — request accepted by router, waiting for response
 
   logic accessPhase;
 
   always_comb
     accessPhase = i_psel && i_penable;
 
-  logic readReqAccepted;
+  logic reqAccepted;
 
   always_comb
-    readReqAccepted = accessPhase && !i_pwrite && addrHit && i_niToRouterReady;
+    reqAccepted = accessPhase && addrHit && i_niToRouterReady;
 
   typedef enum logic
   { ST_IDLE
-  , ST_READ_RESP
+  , ST_RESP
   } ty_state;
 
   ty_state state_q, state_d;
@@ -204,16 +205,16 @@ module niApbInitiator
   always_comb
     case (state_q)
       ST_IDLE:
-        state_d = readReqAccepted ? ST_READ_RESP : ST_IDLE;
-      ST_READ_RESP:
-        state_d = i_routerToNiValid ? ST_IDLE : ST_READ_RESP;
+        state_d = reqAccepted ? ST_RESP : ST_IDLE;
+      ST_RESP:
+        state_d = i_routerToNiValid ? ST_IDLE : ST_RESP;
       default:
         state_d = ST_IDLE;
     endcase
 
   // NoC request valid
-  // Drive valid for both reads and writes, but only in IDLE
-  // (prevents re-sending the read request while waiting for response).
+  // Drive valid only in IDLE (prevents re-sending the request while waiting for
+  // its response).
   always_comb
     if (state_q == ST_IDLE && accessPhase && addrHit)
       o_niToRouterValid = 1'b1;
@@ -223,7 +224,7 @@ module niApbInitiator
   // NoC response ready
   // Accept a response only when waiting for one.
   always_comb
-    if (state_q == ST_READ_RESP)
+    if (state_q == ST_RESP)
       o_routerToNiReady = 1'b1;
     else
       o_routerToNiReady = 1'b0;
@@ -243,29 +244,25 @@ module niApbInitiator
     respFields = respPayload[$bits(pa_noc::ty_APB_PAYLOAD)-1:0];
 
   always_comb
-    if (state_q == ST_READ_RESP && i_routerToNiValid)
+    if (state_q == ST_RESP && i_routerToNiValid)
       o_prdata = respFields.pdata;
     else
       o_prdata = '0;
 
-  // Writes:       complete when router accepts the packet.
-  // Reads (IDLE): stall while request is being sent.
-  // Reads (RESP): complete when response arrives.
-  // No addr hit:  complete immediately (SLVERR).
+  // Hit:         stall while the request is sent, complete on its response.
+  // No addr hit: complete immediately (SLVERR).
   always_comb
-    if (state_q == ST_READ_RESP)
+    if (state_q == ST_RESP)
       o_pready = i_routerToNiValid;
     else if (!accessPhase)
       o_pready = 1'b0;
     else if (!addrHit)
       o_pready = 1'b1;
-    else if (i_pwrite)
-      o_pready = i_niToRouterReady;
     else
       o_pready = 1'b0;
 
   always_comb
-    if (state_q == ST_READ_RESP)
+    if (state_q == ST_RESP)
       o_pslverr = i_routerToNiValid && respFields.pstrb[0];
     else if (!accessPhase)
       o_pslverr = 1'b0;

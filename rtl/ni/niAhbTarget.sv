@@ -6,8 +6,8 @@
 // towards a local AHB-Lite subordinate.
 
 // WRITE: the payload is unpacked into HADDR/HWDATA/HSIZE/HWRITE, address and
-// data phases are driven, and the access completes locally.  Writes are posted
-// (no response packet is sent back), matching the APB/AXI NI behaviour.
+// data phases are driven, and a response packet carrying HRESP is sent back so
+// the initiator only completes the write once it has landed (non-posted).
 
 // READ: the payload is unpacked into HADDR, the address and data phases are
 // driven, HRDATA/HRESP are captured, and a response packet carrying HRDATA (in
@@ -204,18 +204,17 @@ module niAhbTarget
 
   // {{{ FSM
   // The FSM sequences one incoming NoC request through the full AHB-Lite
-  // transaction and, for reads, back into a response packet, handling exactly
-  // one request at a time.
+  // transaction and back into a response packet, handling exactly one request
+  // at a time.
 
   // Single-outstanding guarantee: the FSM leaves ST_IDLE only on reqAccept, and
   // o_routerToNiReady is asserted only in ST_IDLE, so a new request cannot be
-  // consumed until the current one has driven its AHB access (and, for reads,
-  // pushed its response packet back into the mesh).
+  // consumed until the current one has driven its AHB access and pushed its
+  // response packet back into the mesh.
 
-  // Write path: ST_ADDR -> ST_DATA drives the address and data phases; writes
-  // are posted so the FSM returns to ST_IDLE once the data phase completes.
-  // Read path: ST_ADDR -> ST_DATA captures HRDATA/HRESP, then ST_RESP sends the
-  // response packet and blocks until i_niToRouterReady accepts it.
+  // ST_ADDR -> ST_DATA drives the address and data phases (capturing
+  // HRDATA/HRESP), then ST_RESP sends the response packet (reads and writes)
+  // and blocks until i_niToRouterReady accepts it.
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
       state_q <= ST_IDLE;
@@ -229,10 +228,7 @@ module niAhbTarget
       ST_ADDR:  // drive the address phase, hold until the slave is ready
         state_d = i_hready ? ST_DATA : ST_ADDR;
       ST_DATA:  // drive the data phase, hold until the slave completes it
-        if (i_hready)
-          state_d = hwrite_q ? ST_IDLE : ST_RESP;
-        else
-          state_d = ST_DATA;
+        state_d = i_hready ? ST_RESP : ST_DATA;
       ST_RESP:  // send response packet, hold until the mesh accepts it
         state_d = i_niToRouterReady ? ST_IDLE : ST_RESP;
       default:
@@ -310,7 +306,7 @@ module niAhbTarget
         o_routerToNiReady = 1'b0;
   end: gen_no_ni_filter
 
-  // Response packet (reads only): HRDATA in the HDATA field position, HRESP in
+  // Response packet: HRDATA in the HDATA field position, HRESP in
   // the HRESP field, HWRITE echoed.  HTRANS/HSIZE fields are unused on a
   // response and are packed as zero.
   // Response destination = request's source coords (dynamic routing).

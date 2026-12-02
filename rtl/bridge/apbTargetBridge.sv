@@ -84,8 +84,7 @@ module apbTargetBridge
   // ready; accepting latches busy_q and the active protocol. While busy,
   // o_routerToNiReady is held low so no further packet is accepted (requests
   // are gated off every target NI), and busy_q clears when the active target
-  // returns to idle -- after it has driven the APB bus and, for reads, sent
-  // its response.
+  // returns to idle -- after it has driven the APB bus and sent its response.
   logic               busy_q;
   pa_noc::ty_PROTOCOL activeProto_q;
 

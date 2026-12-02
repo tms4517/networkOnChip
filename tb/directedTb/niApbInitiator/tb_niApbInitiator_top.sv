@@ -126,20 +126,57 @@ module tb_niApbInitiator_top
   );
 
   // Wire niApbInitiator to NOC at (SRC_ROW, SRC_COL)
-  // Tie off all other NI inputs (no other initiators active)
+  // Every other node is a minimal target model: it captures each request
+  // packet and echoes it back to the requester as an OKAY response (writes are
+  // non-posted, so the initiator waits for this response).
+  // Response = request with src/dst halves of the header swapped and payload
+  // bit 0 (PSTRB[0] == PSLVERR position) cleared.
+  localparam int unsigned HDR_HALF = (2 * COORD_WIDTH) + NI_ID_WIDTH;
+
   for (genvar i = 0; i < GRID_WIDTH; i++) begin: gen_ni_row
     for (genvar j = 0; j < GRID_WIDTH; j++) begin: gen_ni_col
-      always_comb begin
-        if (i == SRC_ROW && j == SRC_COL) begin
-          niToRouter[i][j]      = niToRouter_src;
+      if (i == SRC_ROW && j == SRC_COL) begin: gen_src
+        always_comb
+          niToRouter[i][j] = niToRouter_src;
+
+        always_comb
           niToRouterValid[i][j] = niToRouterValid_src;
+
+        always_comb
           routerToNiReady[i][j] = routerToNiReady_src;
-        end else begin
-          niToRouter[i][j]      = '0;
-          niToRouterValid[i][j] = 1'b0;
-          routerToNiReady[i][j] = 1'b1; // always accept (drain) at idle nodes
-        end
-      end
+      end: gen_src
+      else begin: gen_echo
+        logic [PACKET_WIDTH-1:0] req_q;
+        logic                    respValid_q;
+
+        always_ff @(posedge i_clk, negedge i_arst_n)
+          if (!i_arst_n)
+            respValid_q <= 1'b0;
+          else if (!respValid_q)
+            respValid_q <= routerToNiValid[i][j];
+          else
+            respValid_q <= !niToRouterReady[i][j];
+
+        always_ff @(posedge i_clk)
+          if (routerToNiValid[i][j] && !respValid_q)
+            req_q <= routerToNi[i][j];
+          else
+            req_q <= req_q;
+
+        always_comb
+          niToRouter[i][j] =
+            { req_q[PACKET_WIDTH-1:2*HDR_HALF+1]
+            , 1'b0
+            , req_q[HDR_HALF-1:0]
+            , req_q[2*HDR_HALF-1:HDR_HALF]
+            };
+
+        always_comb
+          niToRouterValid[i][j] = respValid_q;
+
+        always_comb
+          routerToNiReady[i][j] = !respValid_q;
+      end: gen_echo
     end
   end
 
