@@ -203,8 +203,9 @@ module axiLiteToApbBridge
   always_comb
     o_pwdata = wdata_q;
 
+  // APB4: PSTRB must be driven low during read transfers.
   always_comb
-    o_pstrb = wstrb_q;
+    o_pstrb = write_q ? wstrb_q : '0;
   // }}} APB manager outputs
 
 endmodule
