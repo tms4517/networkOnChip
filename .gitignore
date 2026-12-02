@@ -15,6 +15,7 @@ tb/*.verilate
 
 # Ignore generated logs
 **/*.log*
+logs/*
 
 # Ignore VSCode workspace files.
 *.code-workspace
