@@ -205,6 +205,7 @@ module tb_nocBridgeIntegration2_top
   logic [31:0] per_haddr;
   logic [1:0]  per_htrans;
 /* verilator lint_on UNUSEDSIGNAL */
+  logic [2:0]  per_hsize;
   logic [31:0] per_hwdata;
   logic [31:0] per_hrdata; logic per_hready, per_hresp;
 
@@ -222,17 +223,24 @@ module tb_nocBridgeIntegration2_top
   , .o_niToRouter (per_niToRouter), .o_niToRouterValid (per_niToRouterValid)
   , .i_niToRouterReady (per_niToRouterReady)
   , .o_hsel (per_hsel), .o_haddr (per_haddr), .o_hwrite (per_hwrite)
-/* verilator lint_off PINCONNECTEMPTY */
-  , .o_hsize ()
-/* verilator lint_on PINCONNECTEMPTY */
+  , .o_hsize (per_hsize)
   , .o_htrans (per_htrans), .o_hwdata (per_hwdata)
   , .i_hrdata (per_hrdata), .i_hready (per_hready), .i_hresp (per_hresp)
   );
 
-  // Simple zero-wait AHB-Lite slave: 4 word registers.
+  // Simple zero-wait AHB-Lite slave: 4 word registers, byte lanes per HSIZE.
   logic [31:0] slave_reg [0:3];
   logic        dphase_wr;
   logic [1:0]  dphase_addr;
+  logic [3:0]  dphase_lanes;
+  logic [3:0]  aphase_lanes;
+
+  always_comb
+    case (per_hsize)
+      3'd0:    aphase_lanes = 4'b0001 << per_haddr[1:0];
+      3'd1:    aphase_lanes = per_haddr[1] ? 4'b1100 : 4'b0011;
+      default: aphase_lanes = 4'b1111;
+    endcase
 
   always_comb per_hready = 1'b1;
   always_comb per_hresp  = 1'b0;
@@ -246,12 +254,16 @@ module tb_nocBridgeIntegration2_top
       slave_reg[3] <= 32'hC333_3333;
       dphase_wr    <= 1'b0;
       dphase_addr  <= '0;
+      dphase_lanes <= '0;
     end else begin
       if (dphase_wr)
-        slave_reg[dphase_addr] <= per_hwdata;
+        for (int b = 0; b < 4; b++)
+          if (dphase_lanes[b])
+            slave_reg[dphase_addr][8*b +: 8] <= per_hwdata[8*b +: 8];
       if (per_hsel && per_htrans[1]) begin
-        dphase_addr <= per_haddr[3:2];
-        dphase_wr   <= per_hwrite;
+        dphase_addr  <= per_haddr[3:2];
+        dphase_wr    <= per_hwrite;
+        dphase_lanes <= aphase_lanes;
       end else begin
         dphase_wr   <= 1'b0;
       end

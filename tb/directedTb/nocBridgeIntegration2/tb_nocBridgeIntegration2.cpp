@@ -2,7 +2,9 @@
 // A CPU (AXI4-Lite), a DMA (AHB-Lite) and an IO block (APB) all access one AHB
 // peripheral through the NoC.  Packets are opcode-tagged; the peripheral node
 // converts to AHB via the AXI-Lite->AHB / APB->AHB bridges (AHB native).
-// Verifies data integrity and cross-initiator sharing.
+// Verifies data integrity and cross-initiator sharing, and that sub-word AXI /
+// APB writes reach the AHB peripheral as byte/halfword transfers (neighbouring
+// bytes intact) while strobes AHB cannot express return an error.
 
 #include <cstdint>
 #include <cstdlib>
@@ -62,17 +64,21 @@ int main(int argc, char **argv, char **env) {
   };
 
   // ---- CPU AXI4-Lite master ----
-  auto axiWrite = [&](uint32_t addr, uint32_t data) -> bool {
+  // Returns BRESP, or -1 on timeout.
+  auto axiWriteStrb = [&](uint32_t addr, uint32_t data, uint8_t strb) -> int {
     dut->i_awaddr = addr; dut->i_awvalid = 1;
-    dut->i_wdata = data;  dut->i_wstrb = 0xF; dut->i_wvalid = 1;
+    dut->i_wdata = data;  dut->i_wstrb = strb; dut->i_wvalid = 1;
     tick();
     dut->i_awvalid = 0; dut->i_wvalid = 0;
-    if (!waitFor([&]() { return dut->o_bvalid != 0; })) return false;
+    if (!waitFor([&]() { return dut->o_bvalid != 0; })) return -1;
     dut->i_bready = 1;
-    bool ok = (dut->o_bresp == 0);
+    int resp = dut->o_bresp;
     tick();
     dut->i_bready = 0;
-    return ok;
+    return resp;
+  };
+  auto axiWrite = [&](uint32_t addr, uint32_t data) -> bool {
+    return axiWriteStrb(addr, data, 0xF) == 0;
   };
   auto axiRead = [&](uint32_t addr, uint32_t *rdata) -> bool {
     dut->i_araddr = addr; dut->i_arvalid = 1;
@@ -110,21 +116,26 @@ int main(int argc, char **argv, char **env) {
   };
 
   // ---- IO APB master ----
-  auto apbAccess = [&](uint32_t addr, uint32_t data, bool write,
-                       uint32_t *rdata) -> bool {
+  // Returns PSLVERR, or -1 on timeout.
+  auto apbAccessStrb = [&](uint32_t addr, uint32_t data, bool write,
+                           uint32_t *rdata, uint8_t strb) -> int {
     dut->i_apb_paddr = addr; dut->i_apb_pwdata = data;
-    dut->i_apb_pwrite = write ? 1 : 0; dut->i_apb_pstrb = 0xF;
+    dut->i_apb_pwrite = write ? 1 : 0; dut->i_apb_pstrb = write ? strb : 0;
     dut->i_apb_psel = 1; dut->i_apb_penable = 0;
     tick();                   // APB setup phase
     dut->i_apb_penable = 1;   // APB access phase
     tick();
     int guard = 0;
-    while (!dut->o_apb_pready) { tick(); if (++guard > TIMEOUT_CYCLES) return false; }
-    bool ok = (dut->o_apb_pslverr == 0);
+    while (!dut->o_apb_pready) { tick(); if (++guard > TIMEOUT_CYCLES) return -1; }
+    int err = dut->o_apb_pslverr;
     if (!write && rdata) *rdata = dut->o_apb_prdata;
     dut->i_apb_psel = 0; dut->i_apb_penable = 0;
     tick();
-    return ok;
+    return err;
+  };
+  auto apbAccess = [&](uint32_t addr, uint32_t data, bool write,
+                       uint32_t *rdata) -> bool {
+    return apbAccessStrb(addr, data, write, rdata, 0xF) == 0;
   };
   auto apbWrite = [&](uint32_t addr, uint32_t data) -> bool {
     return apbAccess(addr, data, true, nullptr);
@@ -174,12 +185,26 @@ int main(int argc, char **argv, char **env) {
   check(apbRead(0x00000008u, &rd) && rd == 0xDDDD2222u,   "IO   APB  read  reg2");
   check(axiRead(0x00000008u, &rd) && rd == 0xDDDD2222u,   "CPU  AXI  read  reg2 (IO-written)");
 
+  // Sub-word writes through the AXI->AHB and APB->AHB bridges.
+  check(axiWriteStrb(0x00000004u, 0x0000EE00u, 0x2) == 0, "CPU  AXI  write reg1 byte 1 = 0xEE");
+  check(axiRead(0x00000004u, &rd) && rd == 0xAAAAEE11u,   "CPU  AXI  read  reg1 (other bytes intact)");
+  check(apbAccessStrb(0x00000008u, 0x77770000u, true, nullptr, 0xC) == 0,
+        "IO   APB  write reg2 upper halfword = 0x7777");
+  check(apbRead(0x00000008u, &rd) && rd == 0x77772222u,   "IO   APB  read  reg2 (lower half intact)");
+
+  // Strobes AHB cannot express are rejected without touching the peripheral.
+  check(axiWriteStrb(0x00000000u, 0xFFFFFFFFu, 0x5) == 2,  "CPU  AXI  write strobe 0101 -> SLVERR");
+  check(axiRead(0x00000000u, &rd) && rd == 0xC0000000u,   "CPU  AXI  read  reg0 unchanged");
+  check(apbAccessStrb(0x0000000Cu, 0xFFFFFFFFu, true, nullptr, 0x0) == 1,
+        "IO   APB  write strobe 0000 -> PSLVERR");
+  check(apbRead(0x0000000Cu, &rd) && rd == 0xBBBB3333u,   "IO   APB  read  reg3 unchanged");
+
   m_trace->close();
 
   std::cout << "\n=== Results: " << passed << "/" << (passed + failed)
             << " passed ===" << std::endl;
 
-  bool ok = (failed == 0) && (passed == 12);
+  bool ok = (failed == 0) && (passed == 20);
   std::cout << (ok ? "TEST PASSED" : "TEST FAILED") << std::endl;
 
   delete dut;

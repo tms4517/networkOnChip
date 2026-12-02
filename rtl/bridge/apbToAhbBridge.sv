@@ -5,6 +5,11 @@
 // AHB-Lite MANAGER interface (driving a local AHB peripheral).  Each APB access
 // is translated into one AHB single-beat transfer; PREADY is held low until the
 // AHB data phase completes.  HRESP maps to PSLVERR.
+//
+// A write's PSTRB selects the AHB transfer: one byte, an aligned halfword or
+// the full word sets HSIZE and HADDR[1:0].  Any other strobe (including none)
+// cannot be expressed as a single AHB transfer, so it is not issued and the
+// write returns PSLVERR.  Reads are always word transfers.
 
 `default_nettype none
 
@@ -16,6 +21,7 @@ module apbToAhbBridge
 , input  var logic [31:0] i_paddr
 , input  var logic [31:0] i_pwdata
 , input  var logic        i_pwrite
+, input  var logic [3:0]  i_pstrb
 , input  var logic        i_psel
 , input  var logic        i_penable
 , output var logic        o_pready
@@ -46,6 +52,7 @@ module apbToAhbBridge
   logic [31:0] paddr_q;
   logic [31:0] pwdata_q;
   logic        pwrite_q;
+  logic [3:0]  pstrb_q;
   logic [31:0] rdata_q;
   logic        hresp_q;
 
@@ -82,20 +89,65 @@ module apbToAhbBridge
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
+      pstrb_q <= '0;
+    else if (accept)
+      pstrb_q <= i_pstrb;
+    else
+      pstrb_q <= pstrb_q;
+
+  always_ff @(posedge i_clk, negedge i_arst_n)
+    if (!i_arst_n)
       rdata_q <= '0;
     else if (state_q == ST_DATA && i_hready)
       rdata_q <= i_hrdata;
     else
       rdata_q <= rdata_q;
+  // }}} Latched fields
+
+  // {{{ PSTRB -> AHB transfer size and byte address
+  logic       strobeSupported;
+  logic [2:0] strobeHsize;
+  logic [1:0] strobeAddrLsb;
+
+  always_comb
+    case (pstrb_q)
+      4'b0001, 4'b0010, 4'b0100, 4'b1000, 4'b0011, 4'b1100, 4'b1111:
+        strobeSupported = 1'b1;
+      default:
+        strobeSupported = 1'b0;
+    endcase
+
+  always_comb
+    case (pstrb_q)
+      4'b0011, 4'b1100: strobeHsize = 3'd1; // halfword
+      4'b1111:          strobeHsize = 3'd2; // word
+      default:          strobeHsize = 3'd0; // byte
+    endcase
+
+  always_comb
+    case (pstrb_q)
+      4'b0010:          strobeAddrLsb = 2'd1;
+      4'b0100, 4'b1100: strobeAddrLsb = 2'd2;
+      4'b1000:          strobeAddrLsb = 2'd3;
+      default:          strobeAddrLsb = 2'd0;
+    endcase
+
+  // An unsupported write strobe skips the AHB transfer and returns PSLVERR.
+  logic skipAhb;
+
+  always_comb
+    skipAhb = (state_q == ST_ADDR) && pwrite_q && !strobeSupported;
 
   always_ff @(posedge i_clk, negedge i_arst_n)
     if (!i_arst_n)
       hresp_q <= 1'b0;
+    else if (skipAhb)
+      hresp_q <= 1'b1;
     else if (state_q == ST_DATA && i_hready)
       hresp_q <= i_hresp;
     else
       hresp_q <= hresp_q;
-  // }}} Latched fields
+  // }}} PSTRB -> AHB transfer size and byte address
 
   // {{{ FSM
   always_ff @(posedge i_clk, negedge i_arst_n)
@@ -109,7 +161,10 @@ module apbToAhbBridge
       ST_IDLE:
         state_d = accept ? ST_ADDR : ST_IDLE;
       ST_ADDR:
-        state_d = i_hready ? ST_DATA : ST_ADDR;
+        if (skipAhb)
+          state_d = ST_DONE;
+        else
+          state_d = i_hready ? ST_DATA : ST_ADDR;
       ST_DATA:
         state_d = i_hready ? ST_DONE : ST_DATA;
       ST_DONE:
@@ -132,20 +187,20 @@ module apbToAhbBridge
 
   // {{{ AHB manager outputs
   always_comb
-    o_hsel = (state_q == ST_ADDR) || (state_q == ST_DATA);
+    o_hsel = ((state_q == ST_ADDR) && !skipAhb) || (state_q == ST_DATA);
 
   always_comb
-    o_htrans = (state_q == ST_ADDR) ? pa_noc::AHB_TRANS_NONSEQ
-                                    : pa_noc::AHB_TRANS_IDLE;
+    o_htrans = ((state_q == ST_ADDR) && !skipAhb) ? pa_noc::AHB_TRANS_NONSEQ
+                                                  : pa_noc::AHB_TRANS_IDLE;
 
   always_comb
-    o_haddr = paddr_q;
+    o_haddr = pwrite_q ? {paddr_q[31:2], strobeAddrLsb} : paddr_q;
 
   always_comb
     o_hwrite = pwrite_q;
 
   always_comb
-    o_hsize = 3'd2;   // word
+    o_hsize = pwrite_q ? strobeHsize : 3'd2;
 
   always_comb
     o_hwdata = pwdata_q;
