@@ -6,6 +6,20 @@ Initially, the intent of this repository was to gain a practical understanding
 of NOC architecture and build my skills as an ASIC engineer. Over time, the
 repository developed from rudimentary ideas to a deployable IP.
 
+## TL;DR
+
+Connect APB, AHB-Lite and AXI4-Lite endpoints in separate clock domains through
+one 2D mesh, generated from a single JSON description. Any initiator can reach
+any target regardless of protocol: bridges at the target convert the protocol,
+and clock domain crossings are inserted wherever an endpoint's clock differs
+from the fabric's. The generator outputs a self-contained project with RTL, a
+self-checking testbench, slave models, and lint, simulation and synthesis
+flows.
+
+Best suited to control and peripheral traffic: single-beat 32-bit accesses
+with one outstanding transaction per initiator. It is not intended for burst
+or high-bandwidth data paths.
+
 ## Features
 
 - 2D-Mesh topology with deterministic XY routing.
