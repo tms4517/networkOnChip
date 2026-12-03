@@ -10,8 +10,8 @@ clock/reset pair per clock domain; NIs, CDC bridges, router-port muxes, target
 protocol bridges and the mesh are instantiated and wired internally.
 
 The output directory is a self-contained project: rtl/ (NoC library + top),
-tb/ (self-checking testbench), synth/ (Yosys script) and a Makefile with
-lint, sim and synth targets.
+tb/ (self-checking testbench), synth/ (Yosys script), architecture.md
+(Mermaid diagram) and a Makefile with lint, sim and synth targets.
 
 Usage: nocGen.py <config.json> -o <outDir>
 """
@@ -1283,6 +1283,138 @@ class TestbenchEmitter:
 # }}} Testbench emission
 
 
+# {{{ Architecture diagram emission
+
+def addressRange(base, end):
+    return "0x{:04X}_{:04X} - 0x{:04X}_{:04X}".format(
+        base >> 16, base & 0xFFFF, end >> 16, end & 0xFFFF)
+
+
+CLOCK_COLOURS = [
+    "fill:#dfe9f7,stroke:#335",
+    "fill:#fde2cf,stroke:#853",
+    "fill:#dff3df,stroke:#353",
+    "fill:#f3dff3,stroke:#535",
+    "fill:#fff5c7,stroke:#663",
+    "fill:#d9f2f2,stroke:#355",
+]
+
+
+def diagram(noc):
+    """Markdown page with a Mermaid block diagram of the generated NoC.
+
+    Routers sit on even grid cells so mesh links are straight lines; each
+    router's NIs stack in the cell diagonally below-right of it.
+    """
+    gw = noc.gridWidth
+    columns = 2 * gw
+
+    def niModule(node):
+        if node.kind == "target" and noc.mixed:
+            return TARGET_BRIDGE[node.protocol][0]
+        return "ni{}{}".format(PROTOCOL_CAMEL[node.protocol],
+                               capitalise(node.kind))
+
+    def stack(node):
+        """Blocks from nearest the router to the endpoint."""
+        label = "{}<br/>{} {}".format(node.name, PROTOCOL_TITLE[node.protocol],
+                                      node.kind)
+        for base, end in node.regions:
+            label += "<br/>" + addressRange(base, end)
+        label += "<br/>clock: {}".format(node.clock)
+        ni = niModule(node)
+        if noc.maxNiPerRouter > 1:
+            ni += "<br/>NI ID {}".format(node.niId)
+        blocks = ['cdc_{}["cdcNiBridge<br/>{} to {}"]'.format(
+            node.name, node.clock, noc.fabricClock)] if node.cdc else []
+        return blocks + ['ni_{}["{}"]'.format(node.name, ni),
+                         'ep_{}["{}"]'.format(node.name, label)]
+
+    def tile(router):
+        nodes = noc.routerNodes[router]
+        stacks = [stack(node) for node in nodes]
+        depth = max(len(s) for s in stacks)
+        lines = ["  block:tile{}:1".format(router),
+                 "    columns {}".format(len(nodes))]
+        if noc.maxNiPerRouter > 1:
+            lines.append('    port{}["niRouterPort"]:{}'.format(
+                router, len(nodes)))
+        for level in range(depth):
+            lines.append("    " + " ".join(
+                s[level] if level < len(s) else "space" for s in stacks))
+        return lines + ["  end"]
+
+    lines = ["block-beta", "  columns {}".format(columns)]
+    for row in range(gw):
+        lines.append("  " + " ".join(
+            'R{0}(("Router {0}<br/>{1},{2}")) space'.format(
+                row * gw + col, row, col) for col in range(gw)))
+        for col in range(gw):
+            router = row * gw + col
+            lines.append("  space")
+            if router in noc.routerNodes:
+                lines += tile(router)
+            else:
+                lines.append("  space")
+
+    for router in range(noc.numRouters):
+        row, col = router // gw, router % gw
+        if col + 1 < gw:
+            lines.append("  R{} --- R{}".format(router, router + 1))
+        if row + 1 < gw:
+            lines.append("  R{} --- R{}".format(router, router + gw))
+
+    for router, nodes in sorted(noc.routerNodes.items()):
+        port = "port{}".format(router)
+        if noc.maxNiPerRouter > 1:
+            lines.append("  {} --- R{}".format(port, router))
+        for node in nodes:
+            chain = [b.split("[")[0] for b in stack(node)]
+            chain.insert(0, port if noc.maxNiPerRouter > 1
+                         else "R{}".format(router))
+            if node.kind == "initiator":
+                chain.reverse()
+            for src, dst in zip(chain, chain[1:]):
+                lines.append("  {} --> {}".format(src, dst))
+
+    for index, clock in enumerate(noc.clocks):
+        lines.append("  classDef clk_{} {}".format(
+            clock, CLOCK_COLOURS[index % len(CLOCK_COLOURS)]))
+    for clock in noc.clocks:
+        members = []
+        if clock == noc.fabricClock:
+            members += ["R{}".format(r) for r in range(noc.numRouters)]
+            if noc.maxNiPerRouter > 1:
+                members += ["port{}".format(r) for r in sorted(noc.routerNodes)]
+        for node in noc.nodes:
+            blocks = [b.split("[")[0] for b in stack(node)]
+            if node.cdc:
+                if clock == noc.fabricClock:
+                    members.append(blocks[0])
+                blocks = blocks[1:]
+            if node.clock == clock:
+                members += blocks
+        lines.append("  class {} clk_{}".format(",".join(members), clock))
+
+    protocols = ", ".join(PROTOCOL_TITLE[p] for p in noc.protocols)
+    return "\n".join([
+        "# {} architecture".format(noc.topName),
+        "",
+        "Generated by nocGen.py; do not edit.",
+        "",
+        "{0}x{0} mesh on the {1} clock, {2} initiator(s), {3} target(s), "
+        "protocols: {4}.".format(noc.gridWidth, noc.fabricClock,
+                                 len(noc.initiators), len(noc.targets),
+                                 protocols),
+        "Block colour shows the clock domain; routers run on {}."
+        .format(noc.fabricClock),
+        "",
+        "```mermaid",
+    ] + lines + ["```", ""])
+
+# }}} Architecture diagram emission
+
+
 # {{{ Project packaging
 
 TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -1340,6 +1472,7 @@ def writeProject(noc, configPath, outDir):
                            configPath))
     writeFile(os.path.join(outDir, "Makefile"),
               fromTemplate("Makefile", noc, configPath))
+    writeFile(os.path.join(outDir, "architecture.md"), diagram(noc))
     shutil.copyfile(os.path.join(NOC_ROOT, ".svlint.toml"),
                     os.path.join(outDir, ".svlint.toml"))
     shutil.copyfile(configPath, os.path.join(outDir,
