@@ -6,19 +6,6 @@ Initially, the intent of this repository was to gain a practical understanding
 of NOC architecture and build my skills as an ASIC engineer. Over time, the
 repository developed from rudimentary ideas to a deployable IP.
 
-## Tools
-
-| Tool | Used for | Notes |
-| ---- | -------- | ----- |
-| [Verilator](https://www.veripool.org/verilator/) 5.x | Lint and directed / generated testbenches | Generated testbenches use `--timing`. |
-| C++ compiler with C++20 coroutines (GCC >= 10) | Building Verilator testbenches | Override with `make sim CXX=<path/to/g++>`. |
-| [svlint](https://github.com/dalance/svlint) | Style lint | Rules in `.svlint.toml`. |
-| [Yosys](https://github.com/YosysHQ/yosys) + [yosys-slang](https://github.com/povik/yosys-slang) | Generic synthesis | Set `YOSYS_SLANG_LIBSTDCPP` if the plugin needs a newer libstdc++. |
-| Python >= 3.7 | `autoConfiguration/nocGen.py` | Standard library only. |
-| GNU Make | All flows | |
-| JasperGold (optional) | Formal proof of the router (`make formalRouterTb`) | Set `GRID` to prefix a job-submission command. A SymbiYosys flow is on branch `useSbyInsteadOfJasper`. |
-| GTKWave (optional) | Viewing waveforms | |
-
 ## Features
 
 - 2D-Mesh topology with deterministic XY routing.
@@ -110,6 +97,19 @@ repository developed from rudimentary ideas to a deployable IP.
 - A NOC can be auto-configured from a JSON file describing the endpoints. The
   generator produces a self-contained project: RTL, testbench, slave models,
   Makefile with lint, simulation and synthesis targets, and a Yosys script.
+
+## Tools
+
+| Tool | Used for | Notes |
+| ---- | -------- | ----- |
+| [Verilator](https://www.veripool.org/verilator/) 5.x | Lint and directed / generated testbenches | Generated testbenches use `--timing`. |
+| C++ compiler with C++20 coroutines (GCC >= 10) | Building Verilator testbenches | Override with `make sim CXX=<path/to/g++>`. |
+| [svlint](https://github.com/dalance/svlint) | Style lint | Rules in `.svlint.toml`. |
+| [Yosys](https://github.com/YosysHQ/yosys) + [yosys-slang](https://github.com/povik/yosys-slang) | Generic synthesis | Set `YOSYS_SLANG_LIBSTDCPP` if the plugin needs a newer libstdc++. |
+| Python >= 3.7 | `autoConfiguration/nocGen.py` | Standard library only. |
+| GNU Make | All flows | |
+| JasperGold (optional) | Formal proof of the router (`make formalRouterTb`) | Set `GRID` to prefix a job-submission command. A SymbiYosys flow is on branch `useSbyInsteadOfJasper`. |
+| GTKWave (optional) | Viewing waveforms | |
 
 ## Quick start
 
