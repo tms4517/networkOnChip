@@ -110,7 +110,8 @@ or high-bandwidth data paths.
        ```
 - A NOC can be auto-configured from a JSON file describing the endpoints. The
   generator produces a self-contained project: RTL, testbench, slave models,
-  Makefile with lint, simulation and synthesis targets, and a Yosys script.
+  Makefile with lint, simulation and synthesis targets, a Yosys script and a
+  Mermaid architecture diagram (`architecture.md`).
 
 ## Tools
 
