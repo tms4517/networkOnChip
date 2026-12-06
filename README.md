@@ -196,7 +196,12 @@ See: [RTL wiki](https://github.com/tms4517/networkOnChip/wiki/RTL)
 
 ## Constraints
 
-TODO
+`nocGen.py` generates `synth/noc<ProjectName>.sdc` alongside the RTL: one
+clock per clock domain, asynchronous clock groups, I/O delays for every
+protocol port, and Gray-pointer max-delay constraints for every async FIFO.
+Clock periods come from the optional `clockPeriods` configuration key.
+
+See: [Constraints wiki](https://github.com/tms4517/networkOnChip/wiki/Constraints)
 
 ## Verification
 
