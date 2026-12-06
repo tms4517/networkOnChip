@@ -10,7 +10,7 @@ clock/reset pair per clock domain; NIs, CDC bridges, router-port muxes, target
 protocol bridges and the mesh are instantiated and wired internally.
 
 The output directory is a self-contained project: rtl/ (NoC library + top),
-tb/ (self-checking testbench), synth/ (Yosys script), architecture.md
+tb/ (self-checking testbench), synth/ (Yosys script, SDC), architecture.md
 (Mermaid diagram) and a Makefile with lint, sim and synth targets.
 
 Usage: nocGen.py <config.json> -o <outDir>
@@ -120,6 +120,9 @@ PROJECT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 RESERVED_NAME = re.compile(r"^(router\d+.*|niToRouter.*|routerToNi.*|noc)$")
 
 ADDRESS_MAX = 0xFFFF_FFFF
+
+# Period (ps) of clocks not listed in the optional clockPeriods config key.
+DEFAULT_CLOCK_PERIOD = 1000
 
 
 class ConfigError(Exception):
@@ -245,7 +248,8 @@ class Noc:
         if not isinstance(config, dict):
             raise ConfigError("top level must be an object")
         checkKeys(config, ["projectName", "gridWidth", "fabricClock",
-                           "initiators", "targets"], "config")
+                           "clockPeriods", "initiators", "targets"],
+                  "config")
 
         project = require(config, "projectName", "config")
         if not isinstance(project, str) or not PROJECT_NAME.match(project):
@@ -286,6 +290,19 @@ class Noc:
             if node.clock not in self.clocks:
                 self.clocks.append(node.clock)
             node.cdc = node.clock != self.fabricClock
+
+        periods = config.get("clockPeriods", {})
+        if not isinstance(periods, dict):
+            raise ConfigError("clockPeriods must be an object "
+                              "{clock: period in ps}")
+        checkKeys(periods, self.clocks, "clockPeriods")
+        self.clockPeriods = {}
+        for clock in self.clocks:
+            period = periods.get(clock, DEFAULT_CLOCK_PERIOD)
+            if not isInteger(period) or period <= 0:
+                raise ConfigError("clockPeriods: '{}' must be a positive "
+                                  "integer (ps)".format(clock))
+            self.clockPeriods[clock] = period
 
         self.protocols = sorted({n.protocol for n in self.nodes})
         self.mixed = len(self.protocols) > 1
@@ -1415,6 +1432,162 @@ def diagram(noc):
 # }}} Architecture diagram emission
 
 
+# {{{ Constraints emission
+
+def tclList(name, items):
+    width = max(len(item) for item in items)
+    return (["set {} [list \\".format(name)]
+            + ["  {} \\".format(item.ljust(width)) for item in items]
+            + ["]"])
+
+
+def constraints(noc, configPath):
+    """SDC: one clock per domain, all domains asynchronous, IO delays."""
+    width = max(len(clock) for clock in noc.clocks)
+    lines = [
+        "# Copyright (c) {} Tej Sanghavi.".format(datetime.date.today().year),
+        "",
+        "# {}: auto-generated timing constraints. DO NOT EDIT; regenerate"
+        " with".format(noc.topName),
+        "#   autoConfiguration/nocGen.py {}".format(
+            os.path.basename(configPath)),
+        "",
+        "# Clock Definitions",
+    ]
+    for clock in noc.clocks:
+        period = noc.clockPeriods[clock]
+        role = ", fabric" if clock == noc.fabricClock else ""
+        lines.append("# {} clock: {:g} MHz ({} ps period{})".format(
+            clock.ljust(width), 1e6 / period, period, role))
+    for clock in noc.clocks:
+        lines.append("create_clock -name {0}Clk -period {1} "
+                     "[get_ports i_{0}Clk]".format(
+                         clock, noc.clockPeriods[clock]))
+
+    lines += ["", "# Clock Groups (asynchronous domains - CDC handled by"
+              " cdcNiBridge)"]
+    if len(noc.clocks) > 1:
+        lines.append("set_clock_groups -asynchronous \\")
+        for i, clock in enumerate(noc.clocks):
+            last = i == len(noc.clocks) - 1
+            lines.append("  -group [get_clocks {}Clk]{}".format(
+                clock, "" if last else " \\"))
+    else:
+        lines.append("# Single clock domain: nothing to group.")
+
+    lines += ["", "# Input/Output Delay Assumptions",
+              "# Conservative: 40% of period for inputs, 40% for outputs"]
+    for clock in noc.clocks:
+        lines.append("set {} {}".format(
+            (clock + "_period").ljust(width + 7), noc.clockPeriods[clock]))
+    lines.append("")
+    for clock in noc.clocks:
+        for kind in ("input", "output"):
+            lines.append("set {} [expr {{0.4 * ${}_period}}]".format(
+                "{}_{}_delay".format(clock, kind).ljust(width + 13), clock))
+
+    lines += [
+        "",
+        "",
+        "# Input Transitions & Output Loads",
+        "# Every input needs a driver slew and every output a capacitive"
+        " load so the IO",
+        "# paths are bounded for timing/constraint checking.",
+        "set input_transition 20 ;# ps - representative driver slew on all"
+        " input ports",
+        "set output_load      10 ;# fF - typical external net + fanout load"
+        " on outputs",
+        "",
+        "set_input_transition $input_transition [all_inputs]",
+        "set_load             $output_load      [all_outputs]",
+    ]
+
+    for clock in noc.clocks:
+        inputs, outputs = [], []
+        for node in noc.nodes:
+            if node.clock != clock:
+                continue
+            table = (INITIATOR_PORTS if node.kind == "initiator"
+                     else TARGET_PORTS)[node.protocol]
+            for direction, _, signal in table:
+                if direction == "input":
+                    inputs.append("i_" + topPort(node, signal))
+                else:
+                    outputs.append("o_" + topPort(node, signal))
+        if not inputs and not outputs:
+            continue
+        lines += ["", "", "# {} clock domain".format(clock)]
+        if inputs:
+            lines += tclList(clock + "_clock_domain_inputs", inputs) + [""]
+        if outputs:
+            lines += tclList(clock + "_clock_domain_outputs", outputs) + [""]
+        if inputs:
+            lines.append("set_input_delay  -clock {0}Clk ${0}_input_delay  "
+                         "[get_ports ${0}_clock_domain_inputs]".format(clock))
+        if outputs:
+            lines.append("set_output_delay -clock {0}Clk ${0}_output_delay "
+                         "[get_ports ${0}_clock_domain_outputs]".format(clock))
+
+    lines += [
+        "",
+        "",
+        "# Reset Inputs",
+        "# i_<clock>Arst_n are async-assert resets whose deassertion is"
+        " synchronized",
+        "# upstream, so their recovery/removal is timed against their own"
+        " clock.",
+    ]
+    for clock in noc.clocks:
+        lines.append("set_input_delay -clock {0}Clk ${0}_input_delay "
+                     "[get_ports i_{0}Arst_n]".format(clock))
+
+    cdcNodes = [node for node in noc.nodes if node.cdc]
+    for node in cdcNodes:
+        lines += [
+            "",
+            "",
+            "# Async FIFO CDC: {} <-> {} (u_{}Cdc)".format(
+                node.clock, noc.fabricClock, node.name),
+            "# Constrain all Gray pointer bits to arrive at the first"
+            " synchronizer stage",
+            "# within one launch clock period.",
+        ]
+        fifos = [("u_ingressFifo", node.clock, noc.fabricClock),
+                 ("u_egressFifo", noc.fabricClock, node.clock)]
+        for fifo, writeClock, readClock in fifos:
+            path = "u_{}Cdc/{}".format(node.name, fifo)
+            crossings = [("writeGray", "writeGraySyncR", writeClock,
+                          readClock),
+                         ("readGray", "readGraySyncW", readClock,
+                          writeClock)]
+            for source, sync, launch, capture in crossings:
+                lines += [
+                    "",
+                    "# {}: {} pointer {} -> {}".format(
+                        fifo, source[:-4], launch, capture),
+                    "set_max_delay ${}_period \\".format(launch),
+                    "  -datapath_only \\",
+                    "  -from [get_pins {}/{}_q_reg*/Q] \\".format(
+                        path, source),
+                    "  -to   [get_pins {}/{}_q1_reg*/D]".format(path, sync),
+                ]
+
+    if cdcNodes:
+        lines += [
+            "",
+            "",
+            "# Synchronizer identification",
+            "set sync_cells [get_cells -hierarchical *GraySync*_q*_reg*]",
+            "set_attribute $sync_cells async_reg true",
+            "",
+            "# Prevent optimizations on synchronizer flops",
+            "set_dont_touch $sync_cells",
+        ]
+    return "\n".join(lines) + "\n"
+
+# }}} Constraints emission
+
+
 # {{{ Project packaging
 
 TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -1470,6 +1643,8 @@ def writeProject(noc, configPath, outDir):
     writeFile(os.path.join(outDir, "synth", "yosys.ys"),
               fromTemplate(os.path.join("synth", "yosys.ys"), noc,
                            configPath))
+    writeFile(os.path.join(outDir, "synth", noc.topName + ".sdc"),
+              constraints(noc, configPath))
     writeFile(os.path.join(outDir, "Makefile"),
               fromTemplate("Makefile", noc, configPath))
     writeFile(os.path.join(outDir, "architecture.md"), diagram(noc))
