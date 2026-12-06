@@ -2,6 +2,7 @@
   "projectName": "Soc",
   "gridWidth": 2,
   "fabricClock": "fabric",
+  "clockPeriods": {"fabric": 1000, "cpu": 800, "peripheral": 2500},
   "initiators": [
     {"name": "cpu", "protocol": "axiLite", "clock": "cpu", "router": 0},
     {"name": "dma", "protocol": "ahb", "clock": "fabric", "router": 3},
