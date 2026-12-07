@@ -239,7 +239,13 @@ results are in
 
 See: [Verification wiki](https://github.com/tms4517/networkOnChip/wiki/Verification)
 
+## Performance Testing
+
+For the mesh performance benchmark and baseline results, see the
+[Performance Testing page](https://github.com/tms4517/networkOnChip/wiki/PerformanceTesting).
+
 ## Auto-configuration
+
 See: [Auto-Configuration wiki](https://github.com/tms4517/networkOnChip/wiki/Auto-Configuration)
 
 This section also details an example ASIC interconnected using the NOC. See:
