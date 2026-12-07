@@ -54,6 +54,14 @@ $(addsuffix Tb,$(DIRECTED_TBS)): %Tb:
 	cd $(LOG_DIR)/$@ && \
 	$(MAKE) -f $(TB_PATH)/$*/Makefile TB_DIR=$(TB_PATH)/$*/ TEST=$(TEST) | tee sim.log
 
+.PHONY: performanceTestingTb
+performanceTestingTb:
+	mkdir -p $(LOG_DIR)/$@ && \
+	cd $(LOG_DIR)/$@ && \
+	$(MAKE) -f $(NOC_ROOT)/tb/performaceTesting/Makefile \
+	  NOC_ROOT=$(NOC_ROOT) TB_DIR=$(NOC_ROOT)/tb/performaceTesting \
+	  run | tee sim.log
+
 .PHONY: formalRouterTb
 formalRouterTb:
 	mkdir -p $(LOG_DIR)/formalRouterTb && \
