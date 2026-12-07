@@ -3,8 +3,8 @@
 This repository contains an implementation of a Network On Chip (NOC).
 
 Initially, the intent of this repository was to gain a practical understanding
-of NOC architecture and build my skills as an ASIC engineer. Over time, the
-repository developed from rudimentary ideas to a deployable IP.
+of NOC architecture and build my skills as an ASIC engineer. Over time, with
+aid of AI, the repository developed from rudimentary ideas to a deployable IP.
 
 ## TL;DR
 
